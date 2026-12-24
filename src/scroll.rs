@@ -74,13 +74,15 @@ struct Fixed {
 }
 /// Rows at the upper and lower edge, and lanes, that did not move although the page did.
 fn fixed(a: &Prints, b: &Prints) -> Fixed {
-    let same = |y: usize| (0..a.hash.len()).all(|l| a.hash[l][y] == b.hash[l][y] && (a.mean[l][y] - b.mean[l][y]).abs() < 0.5);
+    // Brightness, not the hash: video and dithering change pixels by one step in rows that stand still.
+    let still = |l: usize, y: usize| (a.hash[l][y] == 0) == (b.hash[l][y] == 0) && (a.mean[l][y] - b.mean[l][y]).abs() < 0.5;
+    let same = |y: usize| (0..a.hash.len()).all(|l| still(l, y));
     let top = (0..a.h).take_while(|y| same(*y)).count();
     let bottom = if top == a.h { 0 } else { (0..a.h).rev().take_while(|y| same(*y)).count() };
     let side = (0..a.hash.len())
         .map(|l| {
             let rows: Vec<usize> = (top..a.h - bottom).filter(|y| a.hash[l][*y] != 0 || b.hash[l][*y] != 0).collect();
-            rows.len() > 12 && rows.iter().filter(|y| a.hash[l][**y] == b.hash[l][**y]).count() * 100 >= rows.len() * 98
+            rows.len() > 12 && rows.iter().filter(|y| still(l, **y)).count() * 100 >= rows.len() * 98
         })
         .collect();
     Fixed { top, bottom, side }
