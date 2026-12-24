@@ -139,9 +139,12 @@ fn reload() -> Vec<String> {
         (&h.editor, "edit"),
         (&h.open, "open"),
         (&h.region, "open region"),
-        (&h.window, "quick window"),
-        (&h.fullscreen, "quick fullscreen"),
+        (&h.window, "quick window --editor"),
+        (&h.fullscreen, "edit fullscreen"),
         (&h.record, "record-toggle"),
+        (&h.record_gif, "record-toggle --gif"),
+        (&h.ocr, "ocr"),
+        (&h.scroll, "scroll"),
         (&h.edit_clipboard, "clipboard"),
     ] {
         if !k.is_empty() {
@@ -196,6 +199,7 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
             "--copy" => r.copy = Some(true),
             "--no-copy" => r.copy = Some(false),
             "--editor" => r.edit = true,
+            "--gif" => r.format = Some(config::Format::Gif),
             "--timeout" => drop(need(it.next(), a)?),
             "-o" => r.path = Some(need(it.next(), a)?).filter(|p| p != "-").map(|p| cwd.join(p)),
             a if a.starts_with('-') => return Err(Usage(format!("unknown option {a}")).into()),
@@ -209,7 +213,7 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
         return Err(Usage(format!("unknown mode {}", f.file_name().unwrap_or_default().to_string_lossy())).into());
     }
     match verb {
-        "open" | "edit" | "shot" | "record" => {
+        "open" | "edit" | "shot" | "record" | "scroll" | "ocr" => {
             if overlay::is_open() {
                 bail!("a capture is already open");
             }
@@ -220,6 +224,15 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
             }
             if verb == "shot" && r.path.is_none() {
                 r.path = Some(std::env::temp_dir().join(format!("hyprcapture-shot-{}.png", unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })));
+            }
+            r.scroll = verb == "scroll";
+            if verb == "ocr" {
+                r.pick = Some(Box::new(|i| i.into_iter().for_each(ocr::copy_text)));
+            }
+            if verb == "edit" && r.mode == Some(Mode::Fullscreen) {
+                // Nothing to select, so go straight to the editor.
+                let (all, p) = (capture::monitors(), capture::cursor_pos());
+                r.area = all.iter().find(|m| m.rect.has(p.0, p.1)).or(all.first()).map(|m| m.rect);
             }
             overlay::open(r);
         }
@@ -315,10 +328,14 @@ fn tray(flags: u32) -> NOTIFYICONDATAW {
     let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: win::host(), uID: 1, uFlags: NOTIFY_ICON_DATA_FLAGS(flags), uCallbackMessage: WM_TRAY, ..Default::default() };
     unsafe {
         if let Ok(i) = GetModuleHandleW(None) {
-            n.hIcon = LoadImageW(Some(i.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
+            n.hIcon = LoadImageW(Some(i.into()), PCWSTR(tray_icon() as usize as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
         }
     }
     n
+}
+/// The taskbar has its own light and dark setting.
+fn tray_icon() -> u16 {
+    10 + ui::theme_light(w!("SystemUsesLightTheme")) as u16 + if record::active() { 2 } else { 0 }
 }
 /// Show the tray icon with this hint.
 pub fn set_tray(tip: &str) {
@@ -363,9 +380,12 @@ fn tray_menu(at: (i32, i32)) {
     }
     v.extend([
         item("select_all", "Capture and edit", &h.editor, go("edit")),
-        item("crop", "Capture", &h.open, go("open")),
-        item("screenshot_monitor", "Fullscreen", &h.fullscreen, go("quick fullscreen")),
+        item("select_window", "Window", &h.window, go("quick window --editor")),
+        item("screenshot_monitor", "Fullscreen", &h.fullscreen, go("edit fullscreen")),
         item("radio_button_checked", "Record", &h.record, go("record")).when(!record::active()),
+        item("radio_button_checked", "Record GIF", &h.record_gif, go("record --gif")).when(!record::active()),
+        item("document_scanner", "Copy text from screen", &h.ocr, go("ocr")),
+        item("fit_screen", "Scrolling capture", &h.scroll, go("scroll")),
         line(),
         item("image", "Open an image", "", editwin::open_dialog),
         item("content_paste", "Edit the clipboard", &h.edit_clipboard, go("clipboard")),
@@ -403,6 +423,9 @@ extern "system" fn host(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         m if m != 0 && m == TASKBAR.get() => set_tray("HyprCapture"),
+        WM_SETTINGCHANGE => unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &tray(NIF_ICON.0));
+        },
         WM_QUERYENDSESSION => {
             record::stop_and_wait();
             return LRESULT(1);

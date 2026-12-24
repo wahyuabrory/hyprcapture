@@ -61,6 +61,23 @@ fn starts_cjk(s: &str) -> bool {
     s.chars().next().is_some_and(cjk)
 }
 
+/// Read a picked area and copy its text.
+pub fn copy_text(img: Image) {
+    crate::gfx::work(move || {
+        let r = Config::load().and_then(|c| recognise(&img, &c)).and_then(|p| {
+            let t = p.plain.unwrap_or_else(|| p.lines.iter().map(Line::text).collect::<Vec<_>>().join("\n"));
+            if !t.trim().is_empty() {
+                crate::clip::set_text(&t)?;
+            }
+            Ok(t)
+        });
+        match r {
+            Ok(t) if t.trim().is_empty() => crate::output::toast(&tr("No text found"), "", None),
+            Ok(t) => crate::output::toast(&tr("Copied"), &t.chars().take(200).collect::<String>(), None),
+            Err(e) => crate::output::toast(&tr("OCR failed"), &format!("{e:#}"), None),
+        }
+    });
+}
 pub fn recognise(img: &Image, c: &Config) -> Result<Page> {
     let page = match c.ocr_engine {
         OcrEngine::Windows => by_windows(img, &c.ocr_languages),

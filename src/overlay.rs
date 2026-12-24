@@ -35,6 +35,10 @@ pub struct Request {
     pub pick: Option<Picked>,
     /// Start in the editor with this area.
     pub area: Option<Rect>,
+    /// Record in this format.
+    pub format: Option<Format>,
+    /// Start a scrolling capture of the selected area.
+    pub scroll: bool,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Target {
@@ -108,7 +112,11 @@ fn load_config() -> Config {
     })
 }
 fn start(req: Request) -> Result<()> {
-    let cfg = load_config();
+    let mut cfg = load_config();
+    if let Some(f) = req.format {
+        // An animation plays well at 15 frames per second and stays small.
+        (cfg.record_format, cfg.record_codec, cfg.record_fps, cfg.remember_settings) = (f, Codec::Auto, 15, false);
+    }
     crate::i18n::set(&cfg.language);
     let meta = if cfg.dynamic_window_metadata { foreground_meta() } else { Meta::default() };
     let mons = monitors();
@@ -195,6 +203,10 @@ pub fn quick(req: Request) {
             let shots = grab_monitors(&mons, cfg.include_cursor).into_iter().collect::<Result<Vec<_>>>()?;
             full(&mons, &shots, cfg.fullscreen_scope, at).into_iter().map(|x| x.0).collect()
         };
+        if req.edit {
+            docs.into_iter().for_each(|i| crate::editwin::open(i, None));
+            return Ok(());
+        }
         finish(docs.into_iter().map(Doc::new).collect(), &cfg, &req, mode, meta, at, hdr);
         Ok(())
     };
@@ -486,6 +498,12 @@ impl Overlay {
     fn take(&mut self, t: Target, w: &Rc<Window>) {
         if self.record {
             return self.begin_record(t);
+        }
+        if self.req.scroll {
+            let r = self.rect_of(t);
+            let m = monitor_of(&self.mons, r).clone();
+            self.leaving = Some(Instant::now());
+            return defer(move || crate::scroll::start(r, m, -1.0));
         }
         let mut pics = match self.picture(t) {
             Ok(p) => p,
@@ -1197,6 +1215,10 @@ impl View for Overlay {
                     self.leave()
                 }
             }
+            // The whole screen, as in ShareX.
+            Ev::Key(k @ (VK_SPACE | VK_OEM_3)) if self.drag.is_none() => {
+                self.choose(Target::Full(if k == VK_SPACE { self.cfg.fullscreen_scope } else { FullScope::Current }), w);
+            }
             Ev::Key(VK_RETURN) => {
                 self.drag = None;
                 if let Some(t) = self.aim() {
@@ -1234,7 +1256,6 @@ impl View for Overlay {
         }
         match (self.pending, self.mode) {
             (Some(Target::Region(r)), _) => edge_cursor(self.drag.map_or_else(|| edge_at(r, self.at, self.scale), |d| d.0)),
-            (_, Mode::Region) => IDC_CROSS,
             _ => IDC_ARROW,
         }
     }

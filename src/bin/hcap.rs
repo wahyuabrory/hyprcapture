@@ -16,7 +16,9 @@ hcap: control HyprCapture
   hcap image FILE                         open a picture in the editor
   hcap clipboard                          edit the clipboard picture
   hcap record [mode]                      select and record
-  hcap record-toggle | record-stop
+  hcap record-toggle [--gif] | record-stop
+  hcap scroll                             select an area and capture it while it scrolls
+  hcap ocr                                select an area and copy its text
   hcap state [--follow]                   recording state as JSON
   hcap cancel | reload | quit
 

@@ -48,17 +48,23 @@ pub struct Hotkeys {
     pub window: String,
     pub fullscreen: String,
     pub record: String,
+    pub record_gif: String,
+    pub ocr: String,
+    pub scroll: String,
     pub edit_clipboard: String,
 }
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             editor: "PrintScreen".into(),
-            open: "Ctrl+PrintScreen".into(),
+            open: String::new(),
             region: String::new(),
-            window: String::new(),
-            fullscreen: "Shift+PrintScreen".into(),
-            record: "Alt+PrintScreen".into(),
+            window: "Alt+PrintScreen".into(),
+            fullscreen: "Ctrl+PrintScreen".into(),
+            record: "Alt+Shift+E".into(),
+            record_gif: "Win+Shift+G".into(),
+            ocr: "Win+Shift+,".into(),
+            scroll: "Ctrl+Shift+PrintScreen".into(),
             edit_clipboard: String::new(),
         }
     }
@@ -163,7 +169,7 @@ impl Default for Config {
             remember_settings: false,
             confirm_before_capture: false,
             fusion_mode: true,
-            selection_guides: true,
+            selection_guides: false,
             capture_fullscreen_clients_as_monitor: false,
             dynamic_window_metadata: true,
             window_wheel_scroll: true,

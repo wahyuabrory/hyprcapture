@@ -96,7 +96,10 @@
   "another program uses this key": "其他程序正在使用此按键",
   "cannot store": "无法存储",
   "recording": "正在录制",
-  "unlimited": "无限制"
+  "unlimited": "无限制",
+  "Record GIF": "录制 GIF",
+  "Copy text from screen": "复制屏幕文字",
+  "Scrolling capture": "滚动截图"
  },
  "zh_TW": {
   "Angle": "角度",
@@ -195,7 +198,10 @@
   "another program uses this key": "其他程式正在使用此按鍵",
   "cannot store": "無法儲存",
   "recording": "錄製中",
-  "unlimited": "無限制"
+  "unlimited": "無限制",
+  "Record GIF": "錄製 GIF",
+  "Copy text from screen": "複製螢幕文字",
+  "Scrolling capture": "捲動擷取"
  },
  "ja": {
   "Angle": "角度",
@@ -294,7 +300,10 @@
   "another program uses this key": "別のプログラムがこのキーを使用しています",
   "cannot store": "は保存できません:",
   "recording": "録画中",
-  "unlimited": "無制限"
+  "unlimited": "無制限",
+  "Record GIF": "GIF を録画",
+  "Copy text from screen": "画面の文字をコピー",
+  "Scrolling capture": "スクロールキャプチャ"
  },
  "de": {
   "Angle": "Winkel",
@@ -393,7 +402,10 @@
   "another program uses this key": "ein anderes Programm verwendet diese Taste",
   "cannot store": "kann nicht speichern:",
   "recording": "Aufzeichnung läuft",
-  "unlimited": "unbegrenzt"
+  "unlimited": "unbegrenzt",
+  "Record GIF": "GIF aufzeichnen",
+  "Copy text from screen": "Text vom Bildschirm kopieren",
+  "Scrolling capture": "Scroll-Aufnahme"
  },
  "fr": {
   "Angle": "Angle",
@@ -492,7 +504,10 @@
   "another program uses this key": "un autre programme utilise cette touche",
   "cannot store": "ne peut pas contenir",
   "recording": "enregistrement en cours",
-  "unlimited": "illimité"
+  "unlimited": "illimité",
+  "Record GIF": "Enregistrer un GIF",
+  "Copy text from screen": "Copier le texte à l'écran",
+  "Scrolling capture": "Capture avec défilement"
  },
  "es": {
   "Angle": "Ángulo",
@@ -591,7 +606,10 @@
   "another program uses this key": "otro programa usa esta tecla",
   "cannot store": "no puede guardar",
   "recording": "grabando",
-  "unlimited": "sin límite"
+  "unlimited": "sin límite",
+  "Record GIF": "Grabar GIF",
+  "Copy text from screen": "Copiar texto de la pantalla",
+  "Scrolling capture": "Captura con desplazamiento"
  },
  "ko": {
   "Angle": "각도",
@@ -690,6 +708,9 @@
   "another program uses this key": "다른 프로그램이 이 키를 사용 중입니다",
   "cannot store": "저장할 수 없음:",
   "recording": "녹화 중",
-  "unlimited": "무제한"
+  "unlimited": "무제한",
+  "Record GIF": "GIF 녹화",
+  "Copy text from screen": "화면 텍스트 복사",
+  "Scrolling capture": "스크롤 캡처"
  }
 }

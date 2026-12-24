@@ -93,7 +93,7 @@ const GROUPS: &[&[Choice]] = &[
     &[
         (Tool::Rect, "crop_square", "Rectangle", "R", 0),
         (Tool::Rect, "rounded_corner", "Rounded rectangle", "", 1),
-        (Tool::Rect, "rectangle_fill1", "Filled rectangle", "Shift+D", 2),
+        (Tool::Rect, "rectangle_fill1", "Filled rectangle", "Shift+R", 2),
         (Tool::Ellipse, "circle", "Ellipse", "E", 0),
         (Tool::Ellipse, "circle_fill1", "Filled ellipse", "", 2),
     ],
@@ -102,29 +102,29 @@ const GROUPS: &[&[Choice]] = &[
         (Tool::Arrow, "trending_up", "Curved arrow", "", 1),
         (Tool::Arrow, "open_in_full", "Double headed", "", 2),
         (Tool::Arrow, "swap_calls", "Double curved", "", 3),
-        (Tool::Line, "horizontal_rule", "Line", "W", 0),
+        (Tool::Line, "horizontal_rule", "Line", "L", 0),
     ],
     &[
-        (Tool::Pen, "edit", "Pen", "D", 0),
-        (Tool::Highlighter, "ink_highlighter", "Highlighter", "H", 0),
-        (Tool::Marker, "highlight", "Highlight area", "Shift+H", 0),
-        (Tool::Eraser, "ink_eraser", "Smart eraser", "Shift+E", 0),
+        (Tool::Pen, "edit", "Pen", "F", 0),
+        (Tool::Highlighter, "ink_highlighter", "Highlighter", "Shift+H", 0),
+        (Tool::Marker, "highlight", "Highlight area", "H", 0),
+        (Tool::Eraser, "ink_eraser", "Smart eraser", "W", 0),
     ],
-    &[(Tool::Text, "text_fields", "Text", "T", 0), (Tool::Balloon, "chat_bubble", "Speech balloon", "S", 0)],
-    &[(Tool::Step, "counter_1", "Number", "B", 0)],
+    &[(Tool::Text, "text_fields", "Text", "T", 0), (Tool::Balloon, "chat_bubble", "Speech balloon", "O", 0)],
+    &[(Tool::Step, "counter_1", "Number", "N", 0)],
     &[
-        (Tool::Mosaic, "blur_on", "Mosaic", "G", 0),
-        (Tool::Blur, "lens_blur", "Blur", "Shift+G", 0),
+        (Tool::Mosaic, "blur_on", "Mosaic", "P", 0),
+        (Tool::Blur, "lens_blur", "Blur", "B", 0),
         (Tool::Magnify, "zoom_in", "Magnify", "M", 0),
-        (Tool::Spotlight, "center_focus_strong", "Spotlight", "Shift+B", 0),
+        (Tool::Spotlight, "center_focus_strong", "Spotlight", "S", 0),
     ],
     &[
         (Tool::Image, "image", "Insert image", "I", 0),
-        (Tool::Emoji, "mood", "Emoji", "N", 0),
+        (Tool::Emoji, "mood", "Emoji", "J", 0),
         (Tool::Cursor, "ads_click", "Cursor", "K", 0),
-        (Tool::Clone, "content_copy", "Clone area", "L", 0),
+        (Tool::Clone, "clone", "Clone area", "D", 0),
     ],
-    &[(Tool::Crop, "crop", "Crop", "C", 0), (Tool::CutOut, "content_cut", "Cut out", "Shift+C", 0)],
+    &[(Tool::Crop, "crop", "Crop", "C", 0), (Tool::CutOut, "content_cut", "Cut out", "U", 0)],
 ];
 const PALETTE: [u32; 12] = [0xff5252, 0xff9f1c, 0xffd43b, 0x30d158, 0x22c1c3, 0x2f6bff, 0xec4899, 0x8b5e3c, 0xffffff, 0xa1a1aa, 0x52525b, 0x1c1c1e];
 const EMOJI: &str = "👍 👎 👌 👏 🙏 💪 👀 👉 👈 👆 👇 ✌️ 😀 😂 😅 😊 😍 😎 🤔 😮 😢 😡 🥳 😴 ✅ ❌ ❓ ❗ ⚠️ 🚫 ⭐ 🔥 💡 🎯 🚀 🎉 ❤️ 💔 💯 📌 📍 🔒 🔓 🔍 🐛 🛠️ ⚙️ 📎 1️⃣ 2️⃣ 3️⃣ 4️⃣ 5️⃣ ➡️ ⬅️ ⬆️ ⬇️ 🔄 ⏰ 📷";
@@ -528,7 +528,7 @@ impl Editor {
             if let Ev::Move(p) = ev {
                 self.mouse = *p;
             }
-            if matches!(ev, Ev::Key(VK_ESCAPE) | Ev::Key(VK_O)) {
+            if matches!(ev, Ev::Key(VK_ESCAPE) | Ev::Key(VK_T)) {
                 self.live = None;
                 return;
             }
@@ -950,7 +950,7 @@ impl Editor {
             match k {
                 VK_Z => self.step_history(!s),
                 VK_Y => self.step_history(false),
-                VK_C if s || self.sel.is_none() => self.acts.push(Act::Copy),
+                VK_C if !s => self.acts.push(Act::Copy),
                 VK_C => self.clipboard = self.selected().cloned(),
                 VK_X => {
                     self.clipboard = self.selected().cloned();
@@ -967,7 +967,7 @@ impl Editor {
                     }
                 }
                 VK_S => self.acts.push(if s { Act::SaveAs } else { Act::Save }),
-                VK_P => self.acts.push(Act::Pin),
+                VK_P => self.acts.push(if s { Act::Print } else { Act::Pin }),
                 VK_O => self.acts.push(Act::Open),
                 VK_N => self.acts.push(Act::New),
                 VK_F if s => self.flatten(),
@@ -1000,6 +1000,7 @@ impl Editor {
                 }
             }
             VK_RETURN => self.acts.push(Act::Confirm),
+            VK_DELETE if s => self.clear(),
             VK_DELETE | VK_BACK => self.delete(),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.sel.is_some() => {
                 self.keep();
@@ -1018,11 +1019,13 @@ impl Editor {
             VK_PRIOR => self.order(1),
             VK_NEXT => self.order(-1),
             VK_Z => self.step_history(true),
-            VK_X => self.step_history(false),
+            VK_X => {
+                // Size, as canvas size in ShareX.
+                self.open(Pop::More, RectF::default());
+            }
             VK_Q => self.open(Pop::Color(0), RectF::default()),
-            VK_P => self.acts.push(Act::Pin),
-            VK_O => self.toggle_ocr(),
-            VK_F => self.toggle_fx(),
+            VK_T if s => self.toggle_ocr(),
+            VK_F if s => self.toggle_fx(),
             _ => {
                 let Some(ch) = char::from_u32(k.0 as u32).filter(|c| c.is_ascii_uppercase()) else { return };
                 let want = if s { format!("Shift+{ch}") } else { ch.to_string() };
@@ -1030,6 +1033,13 @@ impl Editor {
                     self.pick(c.0, c.4);
                 }
             }
+        }
+    }
+    fn clear(&mut self) {
+        if !self.doc.anns.is_empty() {
+            self.keep();
+            self.doc.anns.clear();
+            self.sel = None;
         }
     }
     fn flatten(&mut self) {
@@ -1356,22 +1366,22 @@ impl Editor {
                             }
                         }
                         It::Undo => {
-                            if ui.icon(c, r, &t, "undo", 0.0, false, !self.undo.is_empty(), &format!("{} (Z)", tr("Undo"))) {
+                            if ui.icon(c, r, &t, "undo", 0.0, false, !self.undo.is_empty(), &format!("{} (Ctrl+Z)", tr("Undo"))) {
                                 self.step_history(true);
                             }
                         }
                         It::Redo => {
-                            if ui.icon(c, r, &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (X)", tr("Redo"))) {
+                            if ui.icon(c, r, &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (Ctrl+Y)", tr("Redo"))) {
                                 self.step_history(false);
                             }
                         }
                         It::Ocr => {
-                            if ui.icon(c, r, &t, "document_scanner", 0.0, self.live.is_some(), true, &tr("Live text (O)")) {
+                            if ui.icon(c, r, &t, "document_scanner", 0.0, self.live.is_some(), true, &format!("{} (Shift+T)", tr("Live text (O)").replace(" (O)", ""))) {
                                 self.toggle_ocr();
                             }
                         }
                         It::Fx => {
-                            if ui.icon(c, r, &t, "auto_fix_high", 0.0, self.fx.is_some(), true, &format!("{} (F)", tr("Effects"))) {
+                            if ui.icon(c, r, &t, "auto_fix_high", 0.0, self.fx.is_some(), true, &format!("{} (Shift+F)", tr("Effects"))) {
                                 self.toggle_fx();
                             }
                         }
@@ -1773,17 +1783,17 @@ impl Editor {
         let has = self.sel.is_some();
         let any = !self.doc.anns.is_empty();
         let rows: Vec<(&'static str, &str, &str, bool)> = vec![
-            ("push_pin", "Pin", "P", true),
+            ("push_pin", "Pin", "Ctrl+P", true),
             ("content_copy", "Copy image", "Ctrl+C", true),
             ("save", "Save as", "Ctrl+Shift+S", true),
-            ("print", "Print", "", true),
+            ("print", "Print", "Ctrl+Shift+P", true),
             ("file_open", "Open", "Ctrl+O", true),
             ("note_add", "New image", "Ctrl+N", true),
             ("fit_screen", "Fit", "Ctrl+0", true),
             ("flip_to_front", "Bring to front", "Home", has),
             ("flip_to_back", "Send to back", "End", has),
             ("grid_view", "Flatten", "Ctrl+Shift+F", !self.doc.plain()),
-            ("delete", "Clear", "", any),
+            ("delete", "Clear", "Shift+Del", any),
             ("restart_alt", "Reselect", "", self.in_place),
         ];
         let mut picked = None;
@@ -1851,11 +1861,7 @@ impl Editor {
                 7 => self.order(2),
                 8 => self.order(-2),
                 9 => self.flatten(),
-                10 => {
-                    self.keep();
-                    self.doc.anns.clear();
-                    self.sel = None;
-                }
+                10 => self.clear(),
                 _ => self.acts.push(Act::Reselect),
             }
         }

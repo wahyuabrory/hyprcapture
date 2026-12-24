@@ -43,20 +43,23 @@ impl Theme {
     }
 }
 pub fn system_dark() -> bool {
+    !theme_light(windows::core::w!("AppsUseLightTheme"))
+}
+pub fn theme_light(name: windows::core::PCWSTR) -> bool {
     use windows::Win32::System::Registry::*;
     let (mut v, mut n) = (1u32, 4u32);
     unsafe {
         let _ = RegGetValueW(
             HKEY_CURRENT_USER,
             windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            windows::core::w!("AppsUseLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&mut v as *mut u32).cast()),
             Some(&mut n),
         );
     }
-    v == 0
+    v != 0
 }
 pub fn system_accent() -> Color {
     use windows::UI::ViewManagement::*;

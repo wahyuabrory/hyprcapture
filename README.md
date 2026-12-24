@@ -21,16 +21,22 @@ Keep `hyprcapture.exe` and `hcap.exe` in the same folder.
 | Key | Action |
 | --- | --- |
 | PrintScreen | Select an area and edit it in place |
-| Ctrl+PrintScreen | Select an area and capture |
-| Shift+PrintScreen | Capture the full screen |
-| Alt+PrintScreen | Select an area and record |
+| Ctrl+PrintScreen | Edit the full screen |
+| Alt+PrintScreen | Open the active window in the editor |
+| Ctrl+Shift+PrintScreen | Scrolling capture |
+| Alt+Shift+E | Start and stop a recording |
+| Win+Shift+G | Start and stop a GIF recording |
+| Win+Shift+, | Copy text from an area |
+
+While you select an area, Space takes all screens and ` takes the current screen.
 
 If another program such as ShareX uses a key, HyprCapture shows a message. Close that program or change the key in `config.toml`.
 
 ## Editor keys
 
-V select, R rectangle, E ellipse, A arrow, W line, D pen, H highlighter, T text, S balloon, B number, G mosaic, Shift+G blur, M magnify, Shift+B spotlight, I image, N emoji, K cursor, L clone, C crop, Shift+C cut out, O live text, P pin.
-Ctrl+Shift+F opens the effects. Ctrl+C copies. Ctrl+Shift+S saves with a new name.
+The keys are the same as in ShareX: V select, R rectangle, E ellipse, L line, A arrow, F pen, T text, O balloon, N number, I image, J emoji, K cursor, D clone, H highlight, W eraser, B blur, P pixelate, M magnify, S spotlight, C crop, U cut out, X size.
+Ctrl+Z undo, Ctrl+Y redo, Ctrl+C copy the image, Ctrl+Shift+C copy the drawing, Ctrl+S save, Ctrl+Shift+S save with a new name, Ctrl+P pin, Ctrl+Shift+P print, Shift+Delete clear.
+Keys that ShareX does not have: Shift+H freehand highlighter, Shift+T live text, Shift+F effects, Q color.
 
 ## Settings
 
@@ -76,4 +82,4 @@ hcap state --follow
 
 ## Licence
 
-GPL-3.0. HyprCapture and ShareX are GPL-3.0 projects of their authors. The Allo font is under the SIL Open Font License, see `assets/fonts/OFL.txt`.
+GPL-3.0. HyprCapture and ShareX are GPL-3.0 projects of their authors. The Allo font is under the SIL Open Font License, see `assets/fonts/OFL.txt`. The icons are drawn for this project after the shapes in Allo; the letter icons use its outlines.

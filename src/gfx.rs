@@ -598,10 +598,8 @@ impl<'a> Canvas<'a> {
                     Some(d) => d.clone(),
                     None => {
                         let Some(src) = icon_source(name) else { return };
-                        // Direct2D does not read the "0 -960 960 960" view box, so the canvas transform does its work.
-                        let src = src.replacen("viewBox=\"0 -960 960 960\"", "", 1);
                         let Some(st) = windows::Win32::UI::Shell::SHCreateMemStream(Some(src.as_bytes())) else { return };
-                        let Ok(d) = self.dc.CreateSvgDocument(&st, D2D_SIZE_F { width: 960.0, height: 960.0 }) else { return };
+                        let Ok(d) = self.dc.CreateSvgDocument(&st, D2D_SIZE_F { width: 24.0, height: 24.0 }) else { return };
                         m.insert(name, d.clone());
                         d
                     }
@@ -609,11 +607,12 @@ impl<'a> Canvas<'a> {
             };
             if let Ok(root) = doc.GetRoot() {
                 let col = self.color([c[0], c[1], c[2], 1.0]);
-                let _ = root.SetAttributeValue2(w!("fill"), D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR, &col as *const _ as *const _, size_of::<D2D1_COLOR_F>() as u32);
+                for a in [w!("fill"), w!("stroke")] {
+                    let _ = root.SetAttributeValue2(a, D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR, &col as *const _ as *const _, size_of::<D2D1_COLOR_F>() as u32);
+                }
             }
-            // Icons without a view box use the older 24-unit grid.
-            let (k, at) = if icon_source(name).is_some_and(|s| s.contains("viewBox")) { (size / 960.0, (-480.0, 480.0)) } else { (size / 24.0, (-12.0, -12.0)) };
-            let m = Matrix3x2::translation(at.0, at.1) * Matrix3x2::scale(k, k) * Matrix3x2::rotation(rot) * Matrix3x2::translation(r.cx(), r.cy());
+            let k = size / 24.0;
+            let m = Matrix3x2::translation(-12.0, -12.0) * Matrix3x2::scale(k, k) * Matrix3x2::rotation(rot) * Matrix3x2::translation(r.cx(), r.cy());
             self.layer(c[3], None, || self.with(m, || self.dc.DrawSvgDocument(&doc)));
         }
     }
@@ -657,7 +656,7 @@ icons! {
     "more_horiz" "north_east" "open_in_full" "palette" "push_pin" "radio_button_checked" "rectangle" "rectangle_fill1" "redo"
     "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "text_fields"
     "trending_up" "undo" "chat_bubble" "content_cut" "crop" "image" "mood" "ads_click" "ink_eraser" "lens_blur" "zoom_in"
-    "content_copy" "auto_fix_high" "tune" "folder_open" "mic" "volume_up" "stop" "flip"
+    "content_copy" "clone" "auto_fix_high" "tune" "folder_open" "mic" "volume_up" "stop" "flip"
     "rotate_right" "rotate_left" "format_bold" "format_italic" "format_align_left" "format_align_center" "format_align_right"
     "document_scanner" "wallpaper" "add" "print" "gesture" "highlight" "content_paste" "file_open" "flip_to_front" "flip_to_back"
     "star" "aspect_ratio" "search" "note_add"
