@@ -221,6 +221,11 @@ impl Thumb {
         let (p1, p2) = (p.clone(), p.clone());
         let mut v = vec![menu::item("file_open", "Open", "", at(output::open_path)).when(has && ready), menu::item("folder_open", "Open with", "", at(output::open_with)).when(has && ready)];
         if self.video {
+            let p = p.clone();
+            v.push(menu::item("edit", "Edit", "", move || {
+                shut();
+                crate::vidwin::open(p);
+            }).when(ready));
             v.push(menu::item("content_copy", "Copy file", "", move || {
                 if let Err(e) = crate::clip::set_file(&p1) {
                     crate::log(&format!("{e:#}"));
@@ -371,6 +376,10 @@ impl View for Thumb {
             Ev::Up(Btn::Left) => {
                 if self.down.take().is_some() && self.progress.is_none() {
                     match &self.done.path {
+                        Some(p) if self.video => {
+                            let p = p.clone();
+                            defer(move || crate::vidwin::open(p));
+                        }
                         Some(p) => output::open_path(p),
                         None => {
                             let i = self.done.img.clone();

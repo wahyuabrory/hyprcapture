@@ -20,6 +20,7 @@ hcap: control HyprCapture
   hcap scroll                             select an area and capture it while it scrolls
   hcap ocr                                select an area and copy its text
   hcap state [--follow]                   recording state as JSON
+  hcap settings                           open the settings
   hcap cancel | reload | quit
 
 Exit codes: 0 done, 1 cancelled, 2 error, 64 usage.";

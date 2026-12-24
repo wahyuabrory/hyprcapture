@@ -13,7 +13,7 @@ cargo build --release
 .\target\release\hyprcapture.exe
 ```
 
-The program stays in the tray. The tray menu has "Start with Windows", the settings file and the script file.
+The program stays in the tray. Select "Settings" in the tray menu to change its options.
 Keep `hyprcapture.exe` and `hcap.exe` in the same folder.
 
 ## Hotkeys
@@ -30,16 +30,33 @@ Keep `hyprcapture.exe` and `hcap.exe` in the same folder.
 
 While you select an area, Space takes all screens and ` takes the current screen.
 
-If another program such as ShareX uses a key, HyprCapture shows a message. Close that program or change the key in `config.toml`.
+If another program such as ShareX uses a key, HyprCapture shows a message. Close that program or change the key in Settings.
+
+A cross and dashed lines show the start point of an area. Turn them off with "Crosshair" in Settings.
+
+## Window capture without a background
+
+"App only" gives the window alone: no space, no shadow, no background and no empty corners. Turn it on in the capture toolbar, or as the default in Settings, Capture.
 
 ## Editor keys
+
+The wheel scrolls, Shift+wheel scrolls to the side, and Ctrl+wheel zooms at the pointer. Hold Space or the middle button to drag the picture. Ctrl+0 fits the picture and Ctrl+1 shows it at 100%.
+An editor window has no title bar. Drag the empty part of the top bar to move it, double-click there to maximize it, and press Esc to close it. Tab copies the color under the pointer.
+
 
 The keys are the same as in ShareX: V select, R rectangle, E ellipse, L line, A arrow, F pen, T text, O balloon, N number, I image, J emoji, K cursor, D clone, H highlight, W eraser, B blur, P pixelate, M magnify, S spotlight, C crop, U cut out, X size.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+C copy the image, Ctrl+Shift+C copy the drawing, Ctrl+S save, Ctrl+Shift+S save with a new name, Ctrl+P pin, Ctrl+Shift+P print, Shift+Delete clear.
 Keys that ShareX does not have: Shift+H freehand highlighter, Shift+T live text, Shift+F effects, Q color.
 
+## Video editor
+
+Click the thumbnail of a recording to open it. Drag the two handles to trim it. You can also change the speed, remove the sound, change the format, or send one frame to the picture editor.
+Save writes a new file with `-edit` in its name next to the recording. The recording does not change.
+Keys: Space play, Left and Right one frame (with Shift one second), I start, O end, M sound, E edit this frame, Ctrl+S save, Ctrl+C copy the file, Esc close.
+
 ## Settings
 
+The Settings window has the common options and all shortcuts. `hcap settings` also opens it.
 `%APPDATA%\hyprcapture\config.toml` holds every setting with its default value. The names follow `plugin.hyprcapture` in the original.
 Select "Reload" in the tray menu after a hotkey change. Errors go to `hyprcapture.log` in the same folder.
 

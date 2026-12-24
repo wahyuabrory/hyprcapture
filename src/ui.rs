@@ -243,6 +243,10 @@ impl Ui {
         let held = self.active == key;
         (hot && (held || self.active == 0), held && self.down, held && self.released && hot)
     }
+    /// Mark an area that the window draws itself as interface.
+    pub fn cover(&mut self, r: RectF) {
+        self.panels.push(r);
+    }
     pub fn panel(&mut self, c: &Canvas, r: RectF, t: &Theme) {
         self.panels.push(r);
         c.rrect(r, 8.0, alpha(t.surface, 0.97));

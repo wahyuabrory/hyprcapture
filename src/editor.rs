@@ -30,8 +30,8 @@ pub enum Act {
     Reselect,
     Open,
     New,
-    /// The view asked to scroll the source application by this many notches.
-    Scroll(f32),
+    /// Start a scrolling capture of the same area.
+    Scroll,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Drag {
@@ -87,6 +87,10 @@ impl Prefs {
 
 /// (tool, icon, label, shortcut, preset)
 type Choice = (Tool, &'static str, &'static str, &'static str, u8);
+/// The zoom levels of the wheel and the keys.
+const ZOOMS: [f32; 14] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+/// Height of the bar at the top of an editor window.
+pub const TOP: f32 = 56.0;
 /// One strip button per group. The button shows the last used choice.
 const GROUPS: &[&[Choice]] = &[
     &[(Tool::Select, "arrow_selector_tool", "Select", "V", 0)],
@@ -171,7 +175,15 @@ pub struct Editor {
     pub accessory: (f32, f32),
     pub accessory_at: RectF,
     bar: Option<RectF>,
+    /// Buttons in the bar of an editor window, in DIP. The rest of the bar moves the window.
+    pub controls: Vec<RectF>,
+    /// The last colour under the pointer.
+    spot: Color,
     pub in_place: bool,
+    /// Where an in-place picture sits at 100%.
+    home: P,
+    /// Part of a wheel step that is not used yet.
+    wheel: f32,
     pub can_scroll: bool,
     pub hdr: Option<f32>,
     pub show_save: bool,
@@ -222,7 +234,11 @@ impl Editor {
             accessory: (0.0, 0.0),
             accessory_at: RectF::default(),
             bar: None,
+            controls: vec![],
+            spot: rgb(0xffffff),
             in_place: false,
+            home: (0.0, 0.0),
+            wheel: 0.0,
             can_scroll: false,
             hdr: None,
             show_save: true,
@@ -263,25 +279,68 @@ impl Editor {
         RectF::new(p.0 + r.x * z, p.1 + r.y * z, r.w * z, r.h * z)
     }
     fn to_img(&self, p: P) -> P {
-        ((p.0 - self.pan.0) / self.zoom - self.doc.origin.0 as f32, (p.1 - self.pan.1) / self.zoom - self.doc.origin.1 as f32)
+        let (z, o) = self.view();
+        ((p.0 - o.0) / z - self.doc.origin.0 as f32, (p.1 - o.1) / z - self.doc.origin.1 as f32)
     }
     fn to_win(&self, p: P) -> P {
         let (z, o) = self.view();
         (o.0 + (p.0 + self.doc.origin.0 as f32) * z, o.1 + (p.1 + self.doc.origin.1 as f32) * z)
     }
+    /// Put an in-place picture where it is on the screen, at 100%.
+    pub fn place(&mut self, at: P) {
+        self.home = at;
+        (self.zoom, self.pan, self.goal) = (1.0, at, None);
+    }
+    pub fn home(&self) -> P {
+        self.home
+    }
+    /// The window without its margins and the toolbar.
+    fn room(&self) -> RectF {
+        let bar = if self.in_place { 84.0 } else { 0.0 };
+        RectF::new(self.area.x + 24.0, self.area.y + 24.0, self.area.w - 48.0, self.area.h - 48.0 - bar)
+    }
+    /// Keep the picture in the window: centred on an axis where it fits, without empty space where it does not.
+    fn settle(&self, z: f32, pan: P) -> P {
+        if self.in_place && z == 1.0 {
+            return self.home;
+        }
+        let (r, a) = (self.frame_rect(), self.room());
+        let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32| {
+            let (at, size) = (at * z, size * z);
+            if size > len {
+                pan.clamp(lo + len - size - at, lo - at)
+            } else if self.in_place {
+                pan.clamp(lo - at, lo + len - size - at)
+            } else {
+                lo + (len - size) / 2.0 - at
+            }
+        };
+        (axis(pan.0, r.x, r.w, a.x, a.w), axis(pan.1, r.y, r.h, a.y, a.h))
+    }
     pub fn fit(&mut self, animate: bool) {
         let r = self.frame_rect();
-        let a = RectF::new(self.area.x + 24.0, self.area.y + 24.0, self.area.w - 48.0, self.area.h - 48.0 - 84.0);
+        let a = self.room();
+        if self.in_place && r.w <= self.area.w && r.h <= self.area.h {
+            return self.glide(1.0, self.home);
+        }
         let z = (a.w / r.w).min(a.h / r.h).clamp(0.01, 1.0);
         let pan = (a.cx() - (r.x + r.w / 2.0) * z, a.cy() - (r.y + r.h / 2.0) * z);
         if animate { self.glide(z, pan) } else { (self.zoom, self.pan, self.goal) = (z, pan, None) }
     }
-    fn zoom_at(&mut self, at: P, factor: f32) {
-        let z = (self.zoom * factor).clamp(0.05, 32.0);
-        let k = z / self.zoom;
-        self.pan = (at.0 - (at.0 - self.pan.0) * k, at.1 - (at.1 - self.pan.1) * k);
-        self.zoom = z;
-        self.goal = None;
+    /// Zoom and keep the point of the picture that is under `at` there.
+    fn zoom_to(&mut self, at: P, z: f32) {
+        let (z0, p) = self.view();
+        let k = z / z0;
+        let pan = self.settle(z, (at.0 - (at.0 - p.0) * k, at.1 - (at.1 - p.1) * k));
+        self.glide(z, pan);
+    }
+    /// Go to the next fixed zoom level.
+    fn zoom_step(&mut self, at: P, up: bool) {
+        let z = self.zoom;
+        let next = if up { ZOOMS.iter().find(|l| **l > z * 1.001) } else { ZOOMS.iter().rev().find(|l| **l < z * 0.999) };
+        if let Some(l) = next {
+            self.zoom_to(at, *l);
+        }
     }
 
     // ---- history ----
@@ -522,9 +581,10 @@ impl Editor {
         true
     }
     pub fn event(&mut self, ev: &Ev, scale: f32) {
+        let view = self.view();
         if let Some(l) = &mut self.live {
-            let (z, _) = (self.zoom, ());
-            let q = ((self.mouse.0 - self.pan.0) / z - self.doc.origin.0 as f32, (self.mouse.1 - self.pan.1) / z - self.doc.origin.1 as f32);
+            let (z, o) = view;
+            let q = ((self.mouse.0 - o.0) / z - self.doc.origin.0 as f32, (self.mouse.1 - o.1) / z - self.doc.origin.1 as f32);
             if let Ev::Move(p) = ev {
                 self.mouse = *p;
             }
@@ -558,13 +618,27 @@ impl Editor {
                 }
             }
             Ev::Wheel(dx, dy) => {
-                if self.can_scroll && !ctrl() && self.doc.anns.is_empty() && self.display().has(self.mouse) {
-                    self.acts.push(Act::Scroll(*dy));
-                } else if shift() || *dx != 0.0 {
-                    self.pan.0 += (dx + if shift() { *dy } else { 0.0 }) * 80.0 * scale;
-                    self.goal = None;
+                if ctrl() {
+                    if self.wheel * dy < 0.0 {
+                        self.wheel = 0.0;
+                    }
+                    self.wheel += dy;
+                    while self.wheel.abs() >= 1.0 {
+                        self.zoom_step(self.mouse, self.wheel > 0.0);
+                        self.wheel -= self.wheel.signum();
+                    }
                 } else {
-                    self.zoom_at(self.mouse, 1.2f32.powf(*dy));
+                    // A horizontal wheel counts to the right, a vertical wheel counts up.
+                    let (x, y) = if shift() { (dy - dx, 0.0) } else { (-dx, *dy) };
+                    let step = 100.0 * scale;
+                    let pan = self.settle(self.zoom, (self.pan.0 + x * step, self.pan.1 + y * step));
+                    if pan == self.pan {
+                    } else if dx.abs().max(dy.abs()) < 1.0 {
+                        // A touchpad is smooth already.
+                        (self.pan, self.goal) = (pan, None);
+                    } else {
+                        self.glide(self.zoom, pan);
+                    }
                 }
             }
             Ev::Char(c) => {
@@ -653,6 +727,10 @@ impl Editor {
     fn moved(&mut self, p: P) {
         self.mouse = p;
         let q = self.to_img(p);
+        if q.0 >= 0.0 && q.1 >= 0.0 && q.0 < self.doc.base.w as f32 && q.1 < self.doc.base.h as f32 && self.area.has(p) {
+            let v = self.doc.base.at(q.0 as i32, q.1 as i32);
+            self.spot = rgb((v[2] as u32) << 16 | (v[1] as u32) << 8 | v[0] as u32);
+        }
         let (dx, dy) = (q.0 - self.grab.0, q.1 - self.grab.1);
         let grab = self.grab;
         let snap = |a: P, q: P| {
@@ -673,7 +751,9 @@ impl Editor {
         match self.drag {
             Drag::None => {}
             Drag::Pan => {
-                self.pan = (self.pan.0 + p.0 - self.last.0, self.pan.1 + p.1 - self.last.1);
+                let (z, o) = self.view();
+                self.zoom = z;
+                self.pan = self.settle(z, (o.0 + p.0 - self.last.0, o.1 + p.1 - self.last.1));
                 self.goal = None;
                 self.last = p;
             }
@@ -972,15 +1052,9 @@ impl Editor {
                 VK_N => self.acts.push(Act::New),
                 VK_F if s => self.flatten(),
                 VK_0 | VK_NUMPAD0 => self.fit(true),
-                VK_1 | VK_NUMPAD1 => {
-                    let d = self.display();
-                    let c = self.area.center();
-                    let r = self.frame_rect();
-                    let k = 1.0 / self.zoom;
-                    self.glide(1.0, (c.0 - (c.0 - d.x) * k - r.x, c.1 - (c.1 - d.y) * k - r.y));
-                }
-                VK_OEM_PLUS | VK_ADD => self.zoom_at(self.area.center(), 1.25),
-                VK_OEM_MINUS | VK_SUBTRACT => self.zoom_at(self.area.center(), 0.8),
+                VK_1 | VK_NUMPAD1 => self.zoom_to(self.room().center(), 1.0),
+                VK_OEM_PLUS | VK_ADD => self.zoom_step(self.room().center(), true),
+                VK_OEM_MINUS | VK_SUBTRACT => self.zoom_step(self.room().center(), false),
                 _ => {}
             }
             return;
@@ -988,6 +1062,13 @@ impl Editor {
         let nudge = if s { 10.0 } else { 1.0 };
         match k {
             VK_SPACE => self.space = true,
+            VK_TAB if !self.in_place => {
+                let text = hex(self.spot).to_uppercase();
+                match crate::clip::set_text(&text) {
+                    Ok(()) => self.say(format!("{} {text}", tr("Copied"))),
+                    Err(e) => self.say(format!("{e:#}")),
+                }
+            }
             VK_ESCAPE => {
                 if self.pop != Pop::None {
                     self.pop = Pop::None;
@@ -1249,6 +1330,8 @@ impl Editor {
             Style,
             Undo,
             Redo,
+            Copy,
+            Pin,
             Ocr,
             Fx,
             Frame,
@@ -1260,7 +1343,9 @@ impl Editor {
         }
         let subject = self.subject();
         let has_style = subject != Tool::Select && !matches!(subject, Tool::Crop | Tool::CutOut | Tool::Clone) || self.sel.is_some();
-        let mut items: Vec<It> = (0..GROUPS.len()).map(It::Group).collect();
+        let docked = !self.in_place;
+        let mut items: Vec<It> = if docked { vec![It::Copy, It::Save, It::Pin, It::Gap] } else { vec![] };
+        items.extend((0..GROUPS.len()).map(It::Group));
         items.push(It::Gap);
         items.push(It::Color);
         items.push(It::Width);
@@ -1269,20 +1354,29 @@ impl Editor {
         if self.ocr != crate::config::OcrMode::Off {
             items.push(It::Ocr);
         }
-        items.extend([It::Fx, It::Frame, It::More, It::Gap, It::Cancel]);
-        if self.show_save {
-            items.push(It::Save);
+        items.extend([It::Fx, It::Frame, It::More]);
+        if !docked {
+            items.extend([It::Gap, It::Cancel]);
+            if self.show_save {
+                items.push(It::Save);
+            }
+            items.push(It::Ok);
         }
-        items.push(It::Ok);
         let width = |i: &It| match i {
             It::Gap => 9.0,
             It::Width => 44.0,
             _ => 34.0,
         };
         let natural: f32 = items.iter().map(width).sum::<f32>() + 10.0;
-        let pw = natural.min(bounds.w);
+        let info = if docked { self.info(c) } else { vec![] };
+        let info_w: f32 = info.iter().map(|i| i.2).sum();
+        let name = c.gpu.measure("HyprCapture", &ui_bold(17.0)).0 + 36.0;
+        // A narrow window loses the name first, then the readouts.
+        let show_name = docked && natural + name + info_w <= area.w;
+        let show_info = docked && natural + info_w + 12.0 <= area.w;
+        let pw = if docked { area.w } else { natural.min(bounds.w) };
         let mut rows = vec![vec![]];
-        let mut x = 5.0;
+        let mut x = if show_name { name } else { 5.0 };
         for i in items {
             if x + width(&i) > pw - 4.0 {
                 rows.push(vec![]);
@@ -1291,7 +1385,7 @@ impl Editor {
             rows.last_mut().unwrap().push((i, x));
             x += width(&i);
         }
-        let ph = rows.len() as f32 * 36.0 + 6.0;
+        let ph = if docked { TOP } else { rows.len() as f32 * 36.0 + 6.0 };
         let (aw, ah) = self.accessory;
         let gap = if ah > 0.0 { 6.0 } else { 0.0 };
         let (cw, ch) = (pw.max(aw), ph + gap + ah);
@@ -1310,7 +1404,7 @@ impl Editor {
             };
             (x, y.max(bounds.y))
         } else {
-            (area.cx() - cw / 2.0, bounds.b() - ch - 8.0)
+            (area.x, area.y - TOP)
         };
         // Ease the bar to its place, so it follows a resize without jumps.
         let goal = RectF::new(x + cw - pw, y, pw, ph);
@@ -1324,12 +1418,29 @@ impl Editor {
         self.bar = Some(now);
         self.accessory_at = RectF::new(now.r() - aw, now.b() + gap, aw, ah);
         let intro = ui.enter(id("editor bar"), true, 140.0);
-        let bar = now.offset(0.0, (1.0 - intro) * 8.0);
+        let bar = if docked { now } else { now.offset(0.0, (1.0 - intro) * 8.0) };
+        let pad = if docked { (TOP - 36.0) / 2.0 } else { 3.0 };
+        self.controls.clear();
         c.layer(intro, None, || {
-            ui.panel(c, bar, &t);
+            if docked {
+                ui.cover(bar);
+                c.fill(bar, t.surface);
+                c.fill(RectF::new(bar.x, bar.b() - 1.0, bar.w, 1.0), t.border);
+                if show_name {
+                    c.text("HyprCapture", RectF::new(bar.x + 18.0, bar.y, name, bar.h), &ui_bold(17.0), t.ink, Align::Left);
+                }
+                if show_info {
+                    self.draw_info(c, bar, &info);
+                }
+            } else {
+                ui.panel(c, bar, &t);
+            }
             for (ri, row) in rows.iter().enumerate() {
                 for (it, ix) in row {
-                    let r = RectF::new(bar.x + ix, bar.y + 3.0 + ri as f32 * 36.0, width(it), 36.0).inset(0.0);
+                    let r = RectF::new(bar.x + ix, bar.y + pad + ri as f32 * 36.0, width(it), 36.0);
+                    if docked && *it != It::Gap {
+                        self.controls.push(r);
+                    }
                     match *it {
                         It::Gap => c.fill(RectF::new(r.cx(), r.y + 9.0, 1.0, 18.0), t.border),
                         It::Group(g) => self.group_button(ui, c, r, g),
@@ -1373,6 +1484,16 @@ impl Editor {
                         It::Redo => {
                             if ui.icon(c, r, &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (Ctrl+Y)", tr("Redo"))) {
                                 self.step_history(false);
+                            }
+                        }
+                        It::Copy => {
+                            if ui.icon(c, r, &t, "content_copy", 0.0, false, true, &format!("{} (Ctrl+C)", tr("Copy image"))) {
+                                self.acts.push(Act::Copy);
+                            }
+                        }
+                        It::Pin => {
+                            if ui.icon(c, r, &t, "push_pin", 0.0, false, true, &format!("{} (Ctrl+P)", tr("Pin"))) {
+                                self.acts.push(Act::Pin);
                             }
                         }
                         It::Ocr => {
@@ -1454,6 +1575,39 @@ impl Editor {
             }
         }
     }
+    /// The readouts at the right of the bar: value, name, width.
+    fn info(&self, c: &Canvas) -> Vec<(String, String, f32)> {
+        let zoom = self.goal.map_or(self.zoom, |g| g.2);
+        [
+            (hex(self.spot).to_uppercase(), tr("Tab to copy"), 58.0, "#DDDDDD"),
+            (format!("{} \u{d7} {}", self.doc.base.w, self.doc.base.h), tr("Image size"), 28.0, "0000 \u{d7} 0000"),
+            (format!("{:.0}%", zoom * 100.0), tr("Zoom"), 28.0, "0000%"),
+        ]
+        .into_iter()
+        .map(|(v, n, pad, widest)| {
+            // A fixed width, so the bar stays still while the values change.
+            let w = c.gpu.measure(widest, &ui_bold(13.0)).0.max(c.gpu.measure(&v, &ui_bold(13.0)).0).max(c.gpu.measure(&n, &ui_font(12.0)).0);
+            (v, n, w.ceil() + pad)
+        })
+        .collect()
+    }
+    fn draw_info(&self, c: &Canvas, bar: RectF, info: &[(String, String, f32)]) {
+        let t = self.theme;
+        let mut x = bar.r() - info.iter().map(|i| i.2).sum::<f32>();
+        for (i, (v, n, w)) in info.iter().enumerate() {
+            let at = if i == 0 { x + 38.0 } else { x + 14.0 };
+            if i == 0 {
+                let p = (x + 18.0, bar.cy());
+                c.circle(p, 10.0, self.spot);
+                c.ring(p, 9.5, 1.0, mix(t.ink, t.surface, 0.3));
+            } else {
+                c.fill(RectF::new(x, bar.cy() - 14.0, 1.0, 28.0), t.border);
+            }
+            c.text(v, RectF::new(at, bar.cy() - 18.0, *w, 18.0), &ui_bold(13.0), t.ink, Align::Left);
+            c.text(n, RectF::new(at, bar.cy(), *w, 17.0), &ui_font(12.0), t.muted, Align::Left);
+            x += w;
+        }
+    }
     fn group_button(&mut self, ui: &mut Ui, c: &Canvas, r: RectF, g: usize) {
         let t = self.theme;
         let list = GROUPS[g];
@@ -1494,7 +1648,7 @@ impl Editor {
             Pop::Emoji => (12.0 * 34.0 + 12.0, 5.0 * 34.0 + 12.0),
             Pop::Cursor => (7.0 * 44.0 + 12.0, 2.0 * 44.0 + 12.0),
             Pop::Image => (210.0, 3.0 * 30.0 + 10.0),
-            Pop::More => (290.0, 470.0),
+            Pop::More => (290.0, 526.0),
             Pop::Backdrop => (300.0, 388.0),
             Pop::None => return,
         };
@@ -1795,6 +1949,8 @@ impl Editor {
             ("grid_view", "Flatten", "Ctrl+Shift+F", !self.doc.plain()),
             ("delete", "Clear", "Shift+Del", any),
             ("restart_alt", "Reselect", "", self.in_place),
+            if self.in_place { ("swap_vert", "Scrolling capture", "", self.can_scroll) } else { ("check", "Done", "Enter", true) },
+            ("close", "Close", "Esc", true),
         ];
         let mut picked = None;
         for (i, (icon, label, hint, on)) in rows.iter().enumerate() {
@@ -1862,6 +2018,9 @@ impl Editor {
                 8 => self.order(-2),
                 9 => self.flatten(),
                 10 => self.clear(),
+                12 if self.in_place => self.acts.push(Act::Scroll),
+                12 => self.acts.push(Act::Confirm),
+                13 => self.acts.push(Act::Cancel),
                 _ => self.acts.push(Act::Reselect),
             }
         }

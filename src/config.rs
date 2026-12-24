@@ -79,6 +79,8 @@ pub struct Config {
     pub window_background: WindowBg,
     pub window_border: Decoration,
     pub window_shadow: Decoration,
+    /// Only the app: no space, shadow, border or round corners.
+    pub window_only: bool,
     pub include_cursor: bool,
     pub language: String,
     pub remember_settings: bool,
@@ -164,12 +166,13 @@ impl Default for Config {
             window_background: WindowBg::FollowSystem,
             window_border: Decoration::Keep,
             window_shadow: Decoration::Keep,
+            window_only: false,
             include_cursor: false,
             language: "auto".into(),
             remember_settings: false,
             confirm_before_capture: false,
             fusion_mode: true,
-            selection_guides: false,
+            selection_guides: true,
             capture_fullscreen_clients_as_monitor: false,
             dynamic_window_metadata: true,
             window_wheel_scroll: true,
@@ -236,6 +239,36 @@ impl Default for Config {
     }
 }
 
+/// Set `key = value` in a section of a TOML text; "" is the part before the first section.
+fn set_line(text: &str, section: &str, key: &str, value: &str) -> String {
+    let new = format!("{key} = {value}");
+    let mut out: Vec<String> = vec![];
+    let (mut at, mut done) = (String::new(), false);
+    for l in text.lines() {
+        let s = l.trim();
+        if s.starts_with('[') {
+            if at == section && !done {
+                // Before the empty line that ends the section.
+                let n = out.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+                out.insert(n, new.clone());
+                done = true;
+            }
+            at = s.trim_matches(['[', ']']).trim().into();
+        } else if at == section && !done && s.split('=').next().is_some_and(|k| k.trim() == key) {
+            out.push(new.clone());
+            done = true;
+            continue;
+        }
+        out.push(l.into());
+    }
+    if !done {
+        if at != section {
+            out.push(format!("\n[{section}]"));
+        }
+        out.push(new);
+    }
+    out.join("\n") + "\n"
+}
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("hyprcapture")
 }
@@ -243,8 +276,16 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 impl Config {
-    /// Read the file, creating it with every default on the first start.
+    /// The settings for a capture: the file, then the choices to remember.
     pub fn load() -> Result<Config> {
+        let mut c = Self::read()?;
+        if c.remember_settings {
+            c.recall();
+        }
+        Ok(c)
+    }
+    /// Read the file, creating it with every default on the first start.
+    pub fn read() -> Result<Config> {
         let p = path();
         if !p.exists() {
             std::fs::create_dir_all(dir())?;
@@ -262,10 +303,37 @@ impl Config {
         c.thumbnail_opacity = c.thumbnail_opacity.min(100);
         c.thumbnail_border_size = c.thumbnail_border_size.min(16);
         c.ocr_timeout = c.ocr_timeout.clamp(1, 86400);
-        if c.remember_settings {
-            c.recall();
-        }
         Ok(c)
+    }
+    /// Write the values that differ from `old`. All other lines stay as they are. True means a change.
+    pub fn store(&self, old: &Config) -> Result<bool> {
+        let (a, b) = (toml::Table::try_from(old)?, toml::Table::try_from(self)?);
+        let mut edits = vec![];
+        for (k, v) in &b {
+            match (v, &a[k]) {
+                (toml::Value::Table(v), toml::Value::Table(o)) => edits.extend(v.iter().filter(|(n, v)| o[*n] != **v).map(|(n, v)| (k.as_str(), n, v))),
+                (v, o) if v != o => edits.push(("", k, v)),
+                _ => {}
+            }
+        }
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        let p = path();
+        let mut text = std::fs::read_to_string(&p).with_context(|| format!("Cannot read {}", p.display()))?;
+        for (section, k, v) in &edits {
+            text = set_line(&text, section, k, &v.to_string());
+        }
+        // Never replace the file with one that does not load.
+        toml::from_str::<Config>(&text).with_context(|| format!("{} has an error", p.display()))?;
+        std::fs::write(&p, text).with_context(|| format!("Cannot write {}", p.display()))?;
+        // A new value wins over the remembered one.
+        let last = dir().join("last-settings.json");
+        if let Some(mut m) = std::fs::read_to_string(&last).ok().and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok()) {
+            edits.iter().for_each(|e| drop(m.remove(e.1)));
+            std::fs::write(&last, serde_json::Value::Object(m).to_string())?;
+        }
+        Ok(true)
     }
     pub fn fps_options(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.record_fps_options.split([' ', ',', ';']).filter_map(|s| s.parse().ok()).filter(|n| (1..=240).contains(n)).collect();
@@ -277,7 +345,7 @@ impl Config {
     /// Store the drop-down choices only, as the original does.
     pub fn remember(&self) {
         let v = serde_json::json!({
-            "fullscreen_scope": self.fullscreen_scope, "window_background": self.window_background, "record_format": self.record_format,
+            "fullscreen_scope": self.fullscreen_scope, "window_background": self.window_background, "window_only": self.window_only, "record_format": self.record_format,
             "record_codec": self.record_codec, "record_fps": self.record_fps, "record_max_seconds": self.record_max_seconds,
             "record_window_backend": self.record_window_backend, "record_audio": self.record_audio, "record_audio_mix": self.record_audio_mix,
             "record_audio_output": self.record_audio_output, "record_audio_input": self.record_audio_input,

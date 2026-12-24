@@ -80,7 +80,7 @@ pub fn state() -> String {
 pub fn has_alpha(f: Format) -> bool {
     !matches!(f, Format::Mp4)
 }
-fn animation(f: Format) -> bool {
+pub fn animation(f: Format) -> bool {
     matches!(f, Format::Gif | Format::Apng | Format::Webp)
 }
 fn wants_alpha(c: &Config, window: bool) -> bool {
@@ -123,7 +123,7 @@ pub fn ffmpeg(c: &Config) -> Option<PathBuf> {
     }
     f.clone()
 }
-fn command(exe: &Path) -> Command {
+pub fn command(exe: &Path) -> Command {
     let mut c = Command::new(exe);
     c.creation_flags(crate::ocr::NO_WINDOW).args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
     c
@@ -139,7 +139,7 @@ fn candidates(c: Codec, w: i32, h: i32) -> &'static [&'static str] {
         Codec::Ffv1 => &["ffv1"],
     }
 }
-fn encoder_args(e: &str, cfg: &Config, alpha: bool) -> Vec<String> {
+pub fn encoder_args(e: &str, cfg: &Config, alpha: bool) -> Vec<String> {
     let s = |v: &str| v.split(' ').map(String::from).collect::<Vec<_>>();
     let mut a = s(match e {
         "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => "-preset p4 -rc vbr -cq 22 -b:v 0 -pix_fmt yuv420p",
@@ -162,7 +162,7 @@ fn encoder_args(e: &str, cfg: &Config, alpha: bool) -> Vec<String> {
     v
 }
 /// Try each encoder at the true size, because hardware has size limits.
-fn pick_encoder(exe: &Path, cfg: &Config, w: i32, h: i32, alpha: bool) -> Result<String> {
+pub fn pick_encoder(exe: &Path, cfg: &Config, w: i32, h: i32, alpha: bool) -> Result<String> {
     if animation(cfg.record_format) {
         return Ok("ffv1".into());
     }
@@ -352,7 +352,7 @@ fn iso_now() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 /// Temporary files that go away with this value.
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -569,7 +569,7 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     crate::script::after(ui, &Some(out), mode, &job.meta);
     Ok(())
 }
-fn container_args(f: Format, enc: &str) -> Vec<&'static str> {
+pub fn container_args(f: Format, enc: &str) -> Vec<&'static str> {
     let mut v = vec![];
     if matches!(f, Format::Mp4 | Format::Mov) {
         v.extend(["-movflags", "+faststart"]);
@@ -580,7 +580,7 @@ fn container_args(f: Format, enc: &str) -> Vec<&'static str> {
     v
 }
 /// Run FFmpeg and report its position as a part of `length`.
-fn track_progress(c: &mut Command, length: Duration, tell: &dyn Fn(f32)) -> Result<()> {
+pub fn track_progress(c: &mut Command, length: Duration, tell: &dyn Fn(f32)) -> Result<()> {
     let mut p = c.args(["-progress", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     for l in BufReader::new(p.stdout.take().unwrap()).lines().map_while(|l| l.ok()) {
         if let Some(us) = l.strip_prefix("out_time_us=").and_then(|v| v.parse::<f32>().ok()) {
@@ -589,7 +589,7 @@ fn track_progress(c: &mut Command, length: Duration, tell: &dyn Fn(f32)) -> Resu
     }
     check(p, "output")
 }
-fn animate(exe: &Path, from: &Path, out: &Path, cfg: &Config, length: Duration, tell: &dyn Fn(f32)) -> Result<()> {
+pub fn animate(exe: &Path, from: &Path, out: &Path, cfg: &Config, length: Duration, tell: &dyn Fn(f32)) -> Result<()> {
     let mut c = command(exe);
     c.arg("-i").arg(from);
     match cfg.record_format {

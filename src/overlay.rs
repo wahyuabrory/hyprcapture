@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
@@ -262,6 +263,16 @@ fn full(mons: &[Monitor], shots: &[Image], scope: FullScope, at: (i32, i32)) -> 
 /// Cut the window to its rounded shape and put it on the selected background. Returns the desktop position too.
 fn compose(i: &WindowInfo, img: &Image, cfg: &Config, m: &Monitor, behind: impl FnOnce(Rect) -> Option<Image>) -> Result<(Image, Rect)> {
     let s = m.scale;
+    if cfg.window_only {
+        if i.radius <= 0.0 {
+            return Ok((img.clone(), i.rect));
+        }
+        // Windows draws a thin border around a window with round corners.
+        let e = s.round() as i32;
+        let mut p = img.crop(img.rect().inflate(-e));
+        p.square_corners(i.radius - e as f32);
+        return Ok((p, i.rect.inflate(-e)));
+    }
     let shadow = cfg.window_shadow == Decoration::Keep && !i.fullscreen && i.radius > 0.0;
     let edge = if cfg.window_border == Decoration::Remove && !i.fullscreen { s.round() } else { 0.0 };
     let pad = if shadow { (36.0 * s).round() as i32 } else { 0 };
@@ -313,6 +324,41 @@ fn edge_at(r: Rect, p: (i32, i32), s: f32) -> Edge {
     }
     if e == 0 { 16 } else { e }
 }
+/// A dark cross with a white edge, readable on every picture. Made once per scale.
+fn cross_cursor(scale: f32) -> Option<HCURSOR> {
+    thread_local!(static MADE: RefCell<Vec<(u32, HCURSOR)>> = const { RefCell::new(vec![]) });
+    let key = (scale * 100.0) as u32;
+    if let Some(c) = MADE.with_borrow(|m| m.iter().find(|e| e.0 == key).map(|e| e.1)) {
+        return Some(c);
+    }
+    let (arm, thick) = ((11.0 * scale) as i32, (2.0 * scale).round() as i32);
+    let edge = (2.0 * scale) as i32;
+    let mid = arm + edge + 2;
+    let n = mid * 2 + 1;
+    let inside = |x: i32, y: i32, grow: i32| {
+        // An even thickness puts the extra pixel at the left and at the top.
+        let bar = |v: i32| (mid - thick / 2 - grow..mid - thick / 2 + thick + grow).contains(&v);
+        let long = |v: i32| (mid - arm - grow..mid + arm + grow).contains(&v);
+        long(x) && bar(y) || long(y) && bar(x)
+    };
+    let px: Vec<u32> = (0..n * n)
+        .map(|i| match (i % n, i / n) {
+            (x, y) if inside(x, y, 0) => 0xff1c1c1e,
+            (x, y) if inside(x, y, edge) => 0xffffffff,
+            (x, y) if inside(x, y, edge + 1) => 0x40000000,
+            _ => 0,
+        })
+        .collect();
+    unsafe {
+        let color = CreateBitmap(n, n, 1, 32, Some(px.as_ptr().cast()));
+        let mask = CreateBitmap(n, n, 1, 1, Some(vec![0u8; ((n + 15) / 16 * 2 * n) as usize].as_ptr().cast()));
+        let made = CreateIconIndirect(&ICONINFO { fIcon: false.into(), xHotspot: mid as u32, yHotspot: mid as u32, hbmMask: mask, hbmColor: color });
+        let _ = (DeleteObject(color.into()), DeleteObject(mask.into()));
+        let c = HCURSOR(made.ok()?.0);
+        MADE.with_borrow_mut(|m| m.push((key, c)));
+        Some(c)
+    }
+}
 fn edge_cursor(e: Edge) -> PCWSTR {
     match e {
         1 | 2 => IDC_SIZEWE,
@@ -357,6 +403,8 @@ enum Ctl {
     Range,
     Sel(&'static str),
     Cursor,
+    /// The window without space around it.
+    Only,
     Record,
     Close,
     Ok,
@@ -527,7 +575,7 @@ impl Overlay {
             ed.can_scroll = !matches!(t, Target::Full(_)) && self.req.reply.is_none();
             ed.hdr = self.white();
             let l = self.local(r);
-            ed.pan = (l.x, l.y);
+            ed.place((l.x, l.y));
             self.theme = ed.theme;
             self.pending = None;
             self.sel = r;
@@ -626,11 +674,11 @@ impl Overlay {
                 self.leave();
                 defer(crate::editwin::open_clipboard);
             }
-            Act::Scroll(d) => {
+            Act::Scroll => {
                 let r = self.sel;
                 let hdr = monitor_of(&self.mons, r).clone();
                 self.leaving = Some(Instant::now());
-                defer(move || crate::scroll::start(r, hdr, d));
+                defer(move || crate::scroll::start(r, hdr, -1.0));
             }
         }
     }
@@ -643,9 +691,9 @@ impl Overlay {
                 let (img, r) = p.swap_remove(0);
                 let l = self.local(r);
                 let (ed, _) = self.edit.as_mut().unwrap();
-                let old = (ed.pan.0, ed.pan.1);
+                let old = ed.home();
                 ed.swap_base(img, Some(((l.x - old.0) as i32, (l.y - old.1) as i32)));
-                ed.pan = (l.x, l.y);
+                ed.place((l.x, l.y));
                 ed.hdr = if self.hdr { self.mons.iter().find_map(|m| m.hdr) } else { None };
             }
             Err(e) => self.error = format!("{e:#}"),
@@ -657,6 +705,10 @@ impl Overlay {
             Some((ed, Target::Region(r))) if ed.zoom == 1.0 && ed.fx.is_none() && ed.live.is_none() && (ed.doc.base.w, ed.doc.base.h) == (r.w, r.h) && !ed.doc.backdrop.on => Some(*r),
             _ => None,
         }
+    }
+    /// The user is about to select an area, or draws it now.
+    fn aiming(&self) -> bool {
+        self.cfg.selection_guides && self.mode == Mode::Region && self.pending.is_none() && self.edit.is_none() && !self.ui.over() && self.leaving.is_none()
     }
     fn cycle_windows(&mut self, d: f32) {
         self.wheel += d;
@@ -703,7 +755,12 @@ impl Overlay {
         if self.mons.len() > 1 {
             a.push(Ctl::Sel("Full"));
         }
-        a.push(Ctl::Sel("Bg"));
+        if !self.record {
+            a.push(Ctl::Only);
+        }
+        if self.record || !self.cfg.window_only {
+            a.push(Ctl::Sel("Bg"));
+        }
         a.push(Ctl::Gap);
         if self.req.pick.is_none() && self.req.reply.is_none() {
             a.push(Ctl::Record);
@@ -819,6 +876,7 @@ impl Overlay {
             Ctl::Mode(_) | Ctl::Record | Ctl::Close | Ctl::Ok => 38.0,
             Ctl::Gap => 9.0,
             Ctl::Range => 104.0,
+            Ctl::Only => g.measure(&tr("App only"), &ui_font(13.0)).0 + 52.0,
             Ctl::Cursor => g.measure(&tr("Cursor"), &ui_font(13.0)).0 + 52.0,
             Ctl::Gain(_) => 280.0,
             Ctl::Sel(k) => {
@@ -887,6 +945,9 @@ impl Overlay {
                         Ctl::Range => self.range(ui, c, q),
                         Ctl::Cursor => {
                             ui.toggle(c, q.inset(4.0), &t, &tr("Cursor"), &mut self.cfg.include_cursor);
+                        }
+                        Ctl::Only => {
+                            ui.toggle(c, q.inset(4.0), &t, &tr("App only"), &mut self.cfg.window_only);
                         }
                         Ctl::Sel(k) => {
                             let (items, cur) = self.choices(k);
@@ -958,7 +1019,10 @@ impl Overlay {
         let area = self.local(monitor_of(&self.mons, self.sel).rect);
         let window = matches!(self.edit, Some((_, Target::Window(_))));
         let range = self.cfg.show_hdr_control && self.mons.iter().any(|m| m.hdr.is_some());
-        let sw = if window { self.width(c.gpu, Ctl::Sel("Bg")) } else { 0.0 };
+        let ow = if window { self.width(c.gpu, Ctl::Only) } else { 0.0 };
+        let bw = if window && !self.cfg.window_only { self.width(c.gpu, Ctl::Sel("Bg")) } else { 0.0 };
+        let sw = ow + bw;
+        let mut flip = false;
         let aw = sw + if range { 106.0 } else { 0.0 };
         let grip = self.resizable();
         let Some((mut ed, t)) = self.edit.take() else { return false };
@@ -985,9 +1049,12 @@ impl Overlay {
                         x += 106.0;
                     }
                     if window {
+                        flip = ui.toggle(c, RectF::new(x + 4.0, p.y + 6.0, ow - 8.0, 28.0), &self.theme, &tr("App only"), &mut self.cfg.window_only);
+                    }
+                    if bw > 0.0 {
                         let (items, cur) = self.choices("Bg");
                         let b = RectF::new(area.x / s, area.y / s, area.w / s, area.h / s);
-                        chosen = ui.select(c, RectF::new(x, p.y + 6.0, sw, 28.0), &self.theme, "Bg", &tr("Bg"), &items, cur, b);
+                        chosen = ui.select(c, RectF::new(x + ow, p.y + 6.0, bw, 28.0), &self.theme, "Bg", &tr("Bg"), &items, cur, b);
                     }
                 }
             });
@@ -999,7 +1066,7 @@ impl Overlay {
         self.edit = Some((ed, t));
         if let Some(i) = chosen {
             self.set_choice("Bg", i);
-        } else if hdr != self.hdr {
+        } else if flip || hdr != self.hdr {
             self.refresh();
         }
         for x in acts {
@@ -1098,12 +1165,18 @@ impl View for Overlay {
                 None => {}
             }
             // Full-length guides through the pointer.
-            if self.cfg.selection_guides && self.mode == Mode::Region && self.pending.is_none() && !self.ui.over() && self.leaving.is_none() {
+            if self.aiming() && self.drag.is_none() {
                 let p = ((self.at.0 - self.origin.0) as f32 + 0.5, (self.at.1 - self.origin.1) as f32 + 0.5);
                 let m = self.local(self.mons.iter().find(|m| m.rect.has(self.at.0, self.at.1)).unwrap_or(&self.mons[self.active]).rect);
-                for (width, col) in [(3.0, alpha(rgb(0), a * 110.0 / 255.0)), (1.0, ink(220.0))] {
-                    c.line((m.x, p.1), (m.r(), p.1), width * s, col);
-                    c.line((p.0, m.y), (p.0, m.b()), width * s, col);
+                // Dashes run from the pointer to the edges, with a gap for the cross.
+                let gap = 18.0 * s;
+                for (to, len) in [((-1.0, 0.0), p.0 - m.x), ((1.0, 0.0), m.r() - p.0), ((0.0, -1.0), p.1 - m.y), ((0.0, 1.0), m.b() - p.1)] {
+                    let mut d = gap;
+                    while d < len {
+                        let e = (d + 4.0 * s).min(len);
+                        c.line((p.0 + to.0 * d, p.1 + to.1 * d), (p.0 + to.0 * e, p.1 + to.1 * e), 1.5 * s, alpha(rgb(0x8e8e93), a));
+                        d += 10.0 * s;
+                    }
                 }
             }
         });
@@ -1258,6 +1331,9 @@ impl View for Overlay {
             (Some(Target::Region(r)), _) => edge_cursor(self.drag.map_or_else(|| edge_at(r, self.at, self.scale), |d| d.0)),
             _ => IDC_ARROW,
         }
+    }
+    fn own_cursor(&self) -> Option<HCURSOR> {
+        self.aiming().then(|| cross_cursor(self.scale)).flatten()
     }
     fn editor(&mut self) -> Option<&mut Editor> {
         self.edit.as_mut().map(|e| &mut e.0)

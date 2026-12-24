@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -53,6 +53,14 @@ pub trait View {
     fn event(&mut self, ev: Ev, w: &Rc<Window>);
     fn cursor(&self) -> PCWSTR {
         IDC_ARROW
+    }
+    /// A cursor made by the application, in place of `cursor`.
+    fn own_cursor(&self) -> Option<HCURSOR> {
+        None
+    }
+    /// A frameless window moves when the user drags it at this point.
+    fn moves_window(&self, _p: P, _scale: f32) -> bool {
+        false
     }
     fn editor(&mut self) -> Option<&mut crate::editor::Editor> {
         None
@@ -92,6 +100,8 @@ pub struct Window {
     pub hdr: Option<f32>,
     surface: RefCell<Option<Surface>>,
     tracking: Cell<bool>,
+    /// No title bar; the smallest size in DIP.
+    bare: Cell<Option<(f32, f32)>>,
 }
 type Entry = (Rc<Window>, Rc<RefCell<dyn View>>);
 type Job = Box<dyn FnOnce()>;
@@ -174,7 +184,7 @@ impl Window {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&on as *const BOOL).cast(), 4);
             let mut c = RECT::default();
             GetClientRect(hwnd, &mut c)?;
-            let w = Rc::new(Window { hwnd, size: Cell::new((c.right.max(1), c.bottom.max(1))), hdr: o.hdr, surface: RefCell::new(None), tracking: Cell::new(false) });
+            let w = Rc::new(Window { hwnd, size: Cell::new((c.right.max(1), c.bottom.max(1))), hdr: o.hdr, surface: RefCell::new(None), tracking: Cell::new(false), bare: Cell::new(None) });
             *w.surface.borrow_mut() = Some(w.create_surface()?);
             WINDOWS.with_borrow_mut(|m| m.insert(hwnd.0 as isize, (w.clone(), view)));
             Ok(w)
@@ -241,6 +251,13 @@ impl Window {
     pub fn scale(&self) -> f32 {
         unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0 }
     }
+    /// Remove the title bar and its buttons; keep the shadow, the round corners and the resize edges.
+    pub fn frameless(&self, min: (f32, f32)) {
+        self.bare.set(Some(min));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     pub fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -286,6 +303,9 @@ impl Window {
 
 fn entry(h: HWND) -> Option<Entry> {
     WINDOWS.with_borrow(|m| m.get(&(h.0 as isize)).cloned())
+}
+fn bare(h: HWND) -> Option<(f32, f32)> {
+    entry(h).and_then(|e| e.0.bare.get())
 }
 fn send(h: HWND, ev: Ev) {
     if let Some((w, v)) = entry(h) {
@@ -333,6 +353,48 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                 }
                 LRESULT(0)
+            }
+            WM_NCCALCSIZE if wp.0 != 0 && bare(h).is_some() => {
+                if IsZoomed(h).as_bool() {
+                    // A maximized window is larger than the screen by its frame.
+                    let r = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                    let dpi = GetDpiForWindow(h);
+                    let edge = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let (x, y) = (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + edge, GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + edge);
+                    (r.left, r.right, r.top, r.bottom) = (r.left + x, r.right - x, r.top + y, r.bottom - y);
+                }
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO if bare(h).is_some() => {
+                let (x, y) = bare(h).unwrap_or_default();
+                let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (x * s) as i32, y: (y * s) as i32 };
+                LRESULT(0)
+            }
+            WM_NCHITTEST if bare(h).is_some() => {
+                let (x, y) = xy();
+                let mut p = POINT { x: x as i32, y: y as i32 };
+                let _ = ScreenToClient(h, &mut p);
+                let Some((w, v)) = entry(h) else { return LRESULT(HTCLIENT as isize) };
+                let ((cw, ch), s) = (w.size.get(), w.scale());
+                let e = (6.0 * s) as i32;
+                let (l, r, t, b) = (p.x < e, p.x >= cw - e, p.y < e, p.y >= ch - e);
+                let edge = match (l, r, t, b) {
+                    _ if IsZoomed(h).as_bool() => HTCLIENT,
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, ..) => HTLEFT,
+                    (_, true, ..) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ => HTCLIENT,
+                };
+                if edge == HTCLIENT && v.try_borrow().is_ok_and(|v| v.moves_window((p.x as f32, p.y as f32), s)) {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                LRESULT(edge as isize)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEMOVE => {
@@ -400,7 +462,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_SETCURSOR if lp.0 & 0xffff == HTCLIENT as isize => {
                 if let Some((_, v)) = entry(h) {
                     if let Ok(v) = v.try_borrow() {
-                        SetCursor(LoadCursorW(None, v.cursor()).ok());
+                        SetCursor(v.own_cursor().or_else(|| LoadCursorW(None, v.cursor()).ok()));
                     }
                 }
                 LRESULT(1)

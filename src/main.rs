@@ -24,8 +24,10 @@ mod pipe;
 mod record;
 mod script;
 mod scroll;
+mod settings;
 mod thumb;
 mod ui;
+mod vidwin;
 mod win;
 
 use anyhow::{Result, bail};
@@ -61,6 +63,8 @@ const WM_TRAY: u32 = WM_APP + 10;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 thread_local! {
     static KEYS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(vec![]) };
+    /// Shortcuts that another program holds.
+    static TAKEN: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -108,27 +112,44 @@ fn parse_keys(s: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
         None => bail!("\"{s}\" has no key"),
     }
 }
+/// The name of a key as `parse_keys` reads it. None for a modifier or an unknown key.
+pub fn key_name(vk: u32) -> Option<String> {
+    let names = ["PrintScreen", "Space", "Tab", "Enter", "Escape", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Left", "Right", "Up", "Down", "Pause", "ScrollLock"];
+    let f = (1..=24).map(|n| format!("F{n}"));
+    // The layout gives the character without Shift.
+    let c = char::from_u32(unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7fff).filter(|c| c.is_ascii_graphic() && *c != '+').map(String::from);
+    names.iter().map(|n| n.to_string()).chain(f).chain(c).find(|n| parse_keys(n).is_ok_and(|k| k.1 == vk))
+}
+pub fn key_taken(keys: &str) -> bool {
+    TAKEN.with_borrow(|t| t.iter().any(|k| k == keys))
+}
 /// Register a global hotkey.
 pub fn bind(keys: &str, f: Rc<dyn Fn()>) -> Result<()> {
     let (m, k) = parse_keys(keys)?;
     KEYS.with_borrow_mut(|v| {
         let i = v.len() as i32 + 1;
         if unsafe { RegisterHotKey(Some(win::host()), i, m, k) }.is_err() {
+            TAKEN.with_borrow_mut(|t| t.push(keys.into()));
             bail!("{keys}: {}", tr("another program uses this key"));
         }
         v.push(f);
         Ok(())
     })
 }
-/// Read the settings and the script, and register the hotkeys again.
-fn reload() -> Vec<String> {
-    let mut bad = vec![];
+/// Free all hotkeys.
+pub fn unbind() {
+    TAKEN.take();
     let n = KEYS.with_borrow_mut(|v| std::mem::take(v).len());
     for i in 0..n {
         unsafe {
             let _ = UnregisterHotKey(Some(win::host()), i as i32 + 1);
         }
     }
+}
+/// Read the settings and the script, and register the hotkeys again.
+pub fn reload() -> Vec<String> {
+    let mut bad = vec![];
+    unbind();
     let cfg = Config::load().unwrap_or_else(|e| {
         bad.push(format!("{e:#}"));
         Config::default()
@@ -249,6 +270,7 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
         }
         "record-stop" => record::stop(),
         "cancel" => overlay::cancel(),
+        "settings" => settings::open(),
         "reload" => reload_and_tell(),
         "quit" => quit(),
         v => return Err(Usage(format!("unknown command {v}")).into()),
@@ -351,10 +373,10 @@ pub fn set_tray(tip: &str) {
         }
     }
 }
-fn starts_with_windows() -> bool {
+pub fn starts_with_windows() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
-fn set_start(on: bool) {
+pub fn set_start(on: bool) {
     unsafe {
         let r = if on {
             let v = win::wide(&format!("\"{}\" --background", std::env::current_exe().unwrap_or_default().display()));
@@ -372,7 +394,6 @@ fn tray_menu(at: (i32, i32)) {
     let cfg = Config::load().unwrap_or_default();
     let h = cfg.hotkeys.clone();
     let go = |c: &'static str| move || run_line(c);
-    let auto = starts_with_windows();
     let shots = config::expand(&cfg.save_dir);
     let mut v = vec![];
     if record::active() {
@@ -394,10 +415,8 @@ fn tray_menu(at: (i32, i32)) {
             output::open_path(&shots);
         }),
         line(),
-        item("tune", "Settings file", "", || output::open_path(&config::path())),
-        item("edit", "Script file", "", || output::open_path(&script::ensure())),
+        item("tune", "Settings", "", settings::open),
         item("restart_alt", "Reload", "", reload_and_tell),
-        item(if auto { "check" } else { "add" }, "Start with Windows", "", move || set_start(!auto)),
         line(),
         item("close", "Quit", "", quit),
     ]);

@@ -2,7 +2,7 @@
 use crate::ann::Tool;
 use crate::capture::{cursor_pos, monitors};
 use crate::config::*;
-use crate::editor::{Act, Editor};
+use crate::editor::{Act, Editor, TOP};
 use crate::gfx::*;
 use crate::i18n::tr;
 use crate::img::{Image, Rect};
@@ -77,7 +77,7 @@ pub fn open(img: Image, path: Option<PathBuf>) {
     let c = cursor_pos();
     let Some(m) = mons.iter().find(|m| m.rect.has(c.0, c.1)).or(mons.first()) else { return };
     let s = m.scale;
-    let w = ((img.w as f32 + 96.0 * s).max(980.0 * s) as i32).min((m.work.w as f32 * 0.86) as i32);
+    let w = ((img.w as f32 + 96.0 * s).max(1220.0 * s) as i32).min((m.work.w as f32 * 0.86) as i32);
     let h = ((img.h as f32 + 220.0 * s).max(640.0 * s) as i32).min((m.work.h as f32 * 0.88) as i32);
     let r = Rect::new(m.work.x + (m.work.w - w) / 2, m.work.y + (m.work.h - h) / 2, w, h);
     let mut ed = Editor::new(img, &cfg);
@@ -88,8 +88,7 @@ pub fn open(img: Image, path: Option<PathBuf>) {
         Ok(w) => unsafe {
             let on = BOOL(dark as i32);
             let _ = DwmSetWindowAttribute(w.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&on as *const BOOL).cast(), 4);
-            let c = COLORREF(if dark { 0x100f0f } else { 0xf5f4f4 });
-            let _ = DwmSetWindowAttribute(w.hwnd, DWMWA_CAPTION_COLOR, (&c as *const COLORREF).cast(), 4);
+            w.frameless((820.0, 480.0));
             DragAcceptFiles(w.hwnd, true);
             register(&w, &v);
             v.borrow().title(&w);
@@ -100,6 +99,9 @@ pub fn open(img: Image, path: Option<PathBuf>) {
 }
 /// Open a picture file in the editor.
 pub fn open_file(p: PathBuf) {
+    if crate::vidwin::is_video(&p) {
+        return crate::vidwin::open(p);
+    }
     match Image::load(&p) {
         Ok(i) => open(i, Some(p)),
         Err(e) => output::toast(&tr("Cannot open the image"), &format!("{e:#}"), None),
@@ -176,7 +178,7 @@ impl EditWin {
                 w.close();
                 defer(|| crate::overlay::open(crate::overlay::Request { edit: true, ..Default::default() }));
             }
-            Act::Scroll(_) => {}
+            Act::Scroll => {}
         }
         w.redraw();
     }
@@ -237,7 +239,7 @@ impl View for EditWin {
         let s = w.scale();
         let t = self.ed.theme;
         let all = RectF::new(0.0, 0.0, ww as f32, wh as f32);
-        self.ed.area = all;
+        self.ed.area = RectF::new(0.0, TOP * s, all.w, all.h - TOP * s);
         if !std::mem::replace(&mut self.fitted, true) {
             self.ed.fit(false);
         }
@@ -284,6 +286,9 @@ impl View for EditWin {
     }
     fn cursor(&self) -> windows::core::PCWSTR {
         if self.ui.over() { self.ui.cursor() } else { self.ed.cursor() }
+    }
+    fn moves_window(&self, p: P, s: f32) -> bool {
+        p.1 < TOP * s && !self.ed.controls.iter().any(|r| r.has((p.0 / s, p.1 / s)))
     }
     fn editor(&mut self) -> Option<&mut Editor> {
         Some(&mut self.ed)

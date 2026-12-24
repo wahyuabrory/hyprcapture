@@ -654,10 +654,10 @@ icons! {
     "arrow_selector_tool" "blur_on" "center_focus_strong" "check" "circle" "circle_fill1" "close" "counter_1" "crop_square"
     "dark_mode" "delete" "edit" "fit_screen" "grid_view" "horizontal_rule" "ink_highlighter" "keyboard_arrow_down" "light_mode"
     "more_horiz" "north_east" "open_in_full" "palette" "push_pin" "radio_button_checked" "rectangle" "rectangle_fill1" "redo"
-    "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "text_fields"
+    "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "swap_vert" "play" "pause" "text_fields"
     "trending_up" "undo" "chat_bubble" "content_cut" "crop" "image" "mood" "ads_click" "ink_eraser" "lens_blur" "zoom_in"
     "content_copy" "clone" "auto_fix_high" "tune" "folder_open" "mic" "volume_up" "stop" "flip"
     "rotate_right" "rotate_left" "format_bold" "format_italic" "format_align_left" "format_align_center" "format_align_right"
     "document_scanner" "wallpaper" "add" "print" "gesture" "highlight" "content_paste" "file_open" "flip_to_front" "flip_to_back"
-    "star" "aspect_ratio" "search" "note_add"
+    "star" "aspect_ratio" "search" "note_add" "keyboard"
 }
