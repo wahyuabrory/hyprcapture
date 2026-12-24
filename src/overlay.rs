@@ -268,11 +268,12 @@ fn compose(i: &WindowInfo, img: &Image, cfg: &Config, m: &Monitor, behind: impl 
             return Ok((img.clone(), i.rect));
         }
         // Windows draws a thin border around a window with round corners. Other windows get the same corners.
+        // The cut is a little rounder than the window, so the soft light border does not stay in the corners.
         let e = if i.radius > 0.0 { s.round() as i32 } else { 0 };
         let p = img.crop(img.rect().inflate(-e));
         let r = RectF::new(0.0, 0.0, p.w as f32, p.h as f32);
         let out = gpu().render(p.w, p.h, m.hdr.filter(|_| p.hdr.is_some()), |c| {
-            c.layer(1.0, Some(&c.rrect_geometry(r, i.radius.max(8.0 * s) - e as f32)), || c.image(&p, r, 1.0));
+            c.layer(1.0, Some(&c.rrect_geometry(r, i.radius.max(8.0 * s) + s)), || c.image(&p, r, 1.0));
         })?;
         return Ok((out, i.rect.inflate(-e)));
     }
@@ -1039,7 +1040,9 @@ impl Overlay {
         c.layer(a, None, || {
             again = ed.paint_canvas(c, s);
             let d = ed.display();
-            c.frame(d.inset(-s), 0.0, 2.0 * s, alpha(rgb(0xffffff), 230.0 / 255.0));
+            // The frame follows the round corners of an app.
+            let round = window && self.cfg.window_only && ed.doc.base.at(0, 0)[3] == 0;
+            c.frame(d.inset(-s), if round { 10.0 * s } else { 0.0 }, 2.0 * s, alpha(rgb(0xffffff), 230.0 / 255.0));
             if let Some(r) = grip {
                 handles(c, self.local(r), s);
             }

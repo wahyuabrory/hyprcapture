@@ -1260,7 +1260,9 @@ impl Editor {
         let moving = self.follow();
         let (z, pan) = self.view();
         let d = self.display();
-        let has_alpha = self.doc.backdrop.on && self.doc.backdrop.clear || self.doc.base.at(0, 0)[3] < 255;
+        // An app with only its round corners cut shows the canvas there, not a white checkerboard.
+        let b = &self.doc.base;
+        let has_alpha = if self.doc.backdrop.on { self.doc.backdrop.clear } else { b.at(0, 0)[3] < 255 && b.at(b.w / 2, 0)[3] < 255 };
         if has_alpha && !self.in_place {
             let v = RectF::from_points((d.x.max(self.area.x), d.y.max(self.area.y)), (d.r().min(self.area.r()), d.b().min(self.area.b())));
             checker(c, v, 12.0 * s);
