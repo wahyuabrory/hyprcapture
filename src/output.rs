@@ -42,8 +42,7 @@ pub type Reply = std::sync::mpsc::Sender<Result<PathBuf, String>>;
 /// Render and deliver on a worker thread. The last picture goes to the clipboard and the thumbnail.
 pub fn deliver(docs: Vec<Doc>, d: Deliver, cfg: Config) {
     let ui = Remote::new();
-    std::thread::spawn(move || {
-        com_init();
+    crate::gfx::work(move || {
         let n = docs.len();
         for (i, doc) in docs.into_iter().enumerate() {
             let mut d = d.clone();

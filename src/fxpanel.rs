@@ -34,8 +34,7 @@ impl FxPanel {
     pub fn new() -> Self {
         let (tx, jobs) = mpsc::channel::<Job>();
         let (out, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            com_init();
+        crate::gfx::work(move || {
             while let Ok(mut j) = jobs.recv() {
                 // Only the newest request matters.
                 while let Ok(n) = jobs.try_recv() {

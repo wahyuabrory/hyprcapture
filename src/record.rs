@@ -332,8 +332,7 @@ pub fn start(job: Job) {
     STOP.store(false, Ordering::Relaxed);
     let panel = Panel::open(area, job.cfg.record_countdown_seconds, matches!(job.target, Target::Area(_)));
     let ui = Remote::new();
-    std::thread::spawn(move || {
-        com_init();
+    crate::gfx::work(move || {
         let r = run(&job, area, ui);
         *NOW.lock().unwrap() = None;
         ui.run(move || {

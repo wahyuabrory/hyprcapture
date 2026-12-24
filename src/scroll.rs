@@ -363,8 +363,7 @@ pub fn start(area: Rect, m: Monitor, notches: f32) {
         Err(e) => return crate::log(&format!("scrolling capture: {e:#}")),
     }
     let ui = Remote::new();
-    std::thread::spawn(move || {
-        com_init();
+    crate::gfx::work(move || {
         let r = follow(area, &m, notches, &state, ui);
         ui.run(move || {
             if let Some((w, _)) = LIVE.take() {

@@ -142,6 +142,23 @@ pub fn com_init() {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 }
+/// Run a job on a new thread that may use Direct3D and WIC.
+/// Both must go before the thread ends: Windows frees thread data under the loader lock,
+/// and the graphics driver waits for that same lock when it stops its own threads.
+pub fn work(job: impl FnOnce() + Send + 'static) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            GPU.take();
+            WIC.take();
+        }
+    }
+    std::thread::spawn(move || {
+        com_init();
+        let _clear = Clear;
+        job();
+    });
+}
 pub fn wic() -> IWICImagingFactory {
     WIC.with_borrow_mut(|w| {
         w.get_or_insert_with(|| unsafe {

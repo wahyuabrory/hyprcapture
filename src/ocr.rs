@@ -379,8 +379,7 @@ impl LiveText {
     pub fn start(img: &Image, copy_all: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let img = img.sdr();
-        std::thread::spawn(move || {
-            com_init();
+        crate::gfx::work(move || {
             let _ = tx.send(Config::load().and_then(|c| recognise(&img, &c)));
         });
         Self { page: Page::default(), rx: Some(rx), copy_all, anchor: (0, 0, 0), caret: (0, 0, 0), drag: false, note: None, finished: false, born: Instant::now(), shown: None }

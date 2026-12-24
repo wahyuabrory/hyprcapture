@@ -406,8 +406,7 @@ impl Overlay {
         self.asking = Some(h);
         let (hdr, cursor) = (monitor_of(&self.mons, self.wins[i].rect).hdr, self.cfg.include_cursor);
         let ui = Remote::new();
-        std::thread::spawn(move || {
-            com_init();
+        crate::gfx::work(move || {
             let img = grab(Source::Window(h), cursor, hdr);
             ui.run(move || {
                 let Some((w, v)) = CURRENT.with_borrow(|c| c.clone()) else { return };
