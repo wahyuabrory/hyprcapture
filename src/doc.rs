@@ -108,7 +108,10 @@ impl Doc {
     }
     pub fn draw(&self, c: &Canvas, cache: &Cache, editing: Option<u64>) {
         let inside = |c: &Canvas| {
-            cache.image(c, &self.base, RectF::new(0.0, 0.0, self.base.w as f32, self.base.h as f32), false);
+            // Whole steps stay sharp. Between them the nearest pixel makes uneven rows, so blend there.
+            let k = c.transform().M11;
+            let blend = k < 6.0 && (k - k.round()).abs() > 0.001;
+            cache.image(c, &self.base, RectF::new(0.0, 0.0, self.base.w as f32, self.base.h as f32), blend);
             draw_all(c, &self.base, &self.anns, cache, editing);
         };
         if self.backdrop.on { self.backdrop.draw(c, &self.base, cache, inside) } else { inside(c) }

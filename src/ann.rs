@@ -32,6 +32,10 @@ pub enum Tool {
     Eraser,
     Blur,
     Mosaic,
+    /// Fill an area from its edges, or only the text in it.
+    Remove,
+    /// A measured distance.
+    Ruler,
     Magnify,
     Spotlight,
     Crop,
@@ -41,11 +45,11 @@ impl Tool {
     /// Shapes made of two corner points.
     pub fn boxed(self) -> bool {
         use Tool::*;
-        matches!(self, Rect | Ellipse | Marker | Text | Balloon | Image | Emoji | Cursor | Clone | Blur | Mosaic | Magnify | Spotlight)
+        matches!(self, Rect | Ellipse | Marker | Text | Balloon | Image | Emoji | Cursor | Clone | Blur | Mosaic | Remove | Magnify | Spotlight)
     }
     pub fn stroke(self) -> bool {
         use Tool::*;
-        matches!(self, Rect | Ellipse | Line | Arrow | Pen | Highlighter | Eraser | Balloon | Magnify | Step | Image)
+        matches!(self, Rect | Ellipse | Line | Arrow | Pen | Highlighter | Eraser | Balloon | Magnify | Step | Image | Ruler)
     }
     pub fn fills(self) -> bool {
         matches!(self, Tool::Rect | Tool::Ellipse | Tool::Balloon | Tool::Step)
@@ -57,7 +61,7 @@ impl Tool {
         matches!(self, Tool::Pen | Tool::Highlighter | Tool::Eraser)
     }
     pub fn curved(self) -> bool {
-        matches!(self, Tool::Line | Tool::Arrow)
+        matches!(self, Tool::Line | Tool::Arrow | Tool::Ruler)
     }
     /// (label, low, high, default) of the tool's strength setting.
     pub fn amount(self) -> Option<(&'static str, f32, f32, f32)> {
@@ -96,6 +100,8 @@ pub struct Style {
     pub ellipse: bool,
     pub opacity: f32,
     pub gain: f32,
+    /// Remove: hide text and keep the rest.
+    pub text_only: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -121,6 +127,7 @@ impl Default for Style {
             ellipse: true,
             opacity: 1.0,
             gain: 1.0,
+            text_only: false,
         }
     }
 }
@@ -159,6 +166,10 @@ impl Style {
                 s.radius = 8.0;
             }
             Tool::Image => s.width = 0.0,
+            Tool::Ruler => {
+                s.width = 2.0;
+                s.size = 14.0;
+            }
             _ => {}
         }
         s
@@ -476,6 +487,8 @@ fn effect(base: &Image, a: &Ann, r: Rect, hdr: Option<f32>) -> Image {
             box_blur(&mut f, wide.w as usize, wide.h as usize, a.style.amount);
             to_image(wide.w, wide.h, &f, hdr).crop(r.offset(-wide.x, -wide.y))
         }
+        Tool::Remove if a.style.text_only => hide_text(base, r, hdr),
+        Tool::Remove => fill_from_edges(base, r, hdr),
         Tool::Marker => {
             let k = a.style.color;
             let k: [f32; 3] = std::array::from_fn(|i| if hdr.is_some() { srgb_to_linear(k[i]) } else { k[i] });
@@ -485,6 +498,157 @@ fn effect(base: &Image, a: &Ann, r: Rect, hdr: Option<f32>) -> Image {
         }
         _ => base.crop(r),
     }
+}
+
+/// The middle value of each channel.
+fn median(mut v: Vec<[f32; 4]>) -> [f32; 4] {
+    let m = v.len() / 2;
+    std::array::from_fn(|c| v.select_nth_unstable_by(m, |a, b| a[c].total_cmp(&b[c])).1[c])
+}
+/// Remove an object: every pixel is a mix of the pixels just outside the area, by distance.
+fn fill_from_edges(base: &Image, r: Rect, hdr: Option<f32>) -> Image {
+    let (w, h) = (r.w as usize, r.h as usize);
+    let side = |s: Rect| -> Option<Vec<[f32; 4]>> {
+        if s.intersect(&base.rect()) != s {
+            return None;
+        }
+        let v = region(base, s, hdr);
+        // The median along the side drops a line or a letter that touches the area.
+        let n = (v.len() / 6).clamp(4, 24);
+        Some((0..v.len()).into_par_iter().map(|i| median(v[i.saturating_sub(n)..(i + n + 1).min(v.len())].to_vec())).collect())
+    };
+    let mut sides = [Rect::new(r.x, r.y - 1, r.w, 1), Rect::new(r.x, r.b(), r.w, 1), Rect::new(r.x - 1, r.y, 1, r.h), Rect::new(r.r(), r.y, 1, r.h)].map(side);
+    // When all the other sides have one colour, a side with a different colour touches another object. Its colour must not spread.
+    let mids: Vec<(usize, [f32; 4])> = sides.iter().enumerate().filter_map(|(i, s)| Some((i, median(s.clone()?)))).collect();
+    let alike = |a: &[f32; 4], b: &[f32; 4]| (0..4).all(|c| (a[c] - b[c]).abs() < 0.06);
+    let odd = mids.iter().find(|(i, m)| {
+        let rest: Vec<_> = mids.iter().filter(|o| o.0 != *i).map(|o| o.1).collect();
+        rest.len() > 1 && rest.iter().all(|a| alike(a, &rest[0]) && !alike(a, m))
+    });
+    if let Some((i, _)) = odd {
+        sides[*i] = None;
+    }
+    let [top, bottom, left, right] = sides;
+    if [&top, &bottom, &left, &right].iter().all(|s| s.is_none()) {
+        // The area is the full picture.
+        return to_image(r.w, r.h, &vec![median(region(base, r, hdr)); w * h], hdr);
+    }
+    let out: Vec<_> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (mut s, mut n) = ([0f32; 4], 0f32);
+            for (line, at, d) in [(&top, x, y + 1), (&bottom, x, h - y), (&left, y, x + 1), (&right, y, w - x)] {
+                if let Some(l) = line {
+                    let k = 1.0 / (d * d) as f32;
+                    (0..4).for_each(|c| s[c] += l[at][c] * k);
+                    n += k;
+                }
+            }
+            s.map(|v| v / n)
+        })
+        .collect();
+    to_image(r.w, r.h, &out, hdr)
+}
+/// Paint over the pixels that differ from the background around them. Buttons, cards and pictures of one colour stay.
+fn hide_text(base: &Image, r: Rect, hdr: Option<f32>) -> Image {
+    const CELL: usize = 16;
+    let wide = r.inflate(24).intersect(&base.rect());
+    let f = region(base, wide, hdr);
+    let (w, h) = (wide.w as usize, wide.h as usize);
+    let (cw, ch) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let around = (r.h as usize).clamp(48, 120) / 2;
+    let cells: Vec<[f32; 4]> = (0..cw * ch)
+        .into_par_iter()
+        .map(|i| {
+            let (cx, cy) = (i % cw * CELL + CELL / 2, i / cw * CELL + CELL / 2);
+            let (x0, x1) = (cx.saturating_sub(around), (cx + around).min(w));
+            // Every second pixel is enough for a median.
+            median((cy.saturating_sub(around)..(cy + around).min(h)).step_by(2).flat_map(|y| (x0..x1).step_by(2).map(move |x| (x, y))).map(|(x, y)| f[y * w + x]).collect())
+        })
+        .collect();
+    let level = |v: f32| if hdr.is_some() { v.max(0.0).sqrt() } else { v };
+    let off = |a: &[f32; 4], b: &[f32; 4]| (0..4).map(|c| (level(a[c]) - level(b[c])).abs()).fold(0.0, f32::max);
+    // A pixel is background when it is near the background of its cell or of a neighbour.
+    let mut near: Vec<([f32; 4], bool)> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (cx, cy) = (i % w / CELL, i / w / CELL);
+            let best = (cy.saturating_sub(1)..(cy + 2).min(ch))
+                .flat_map(|y| (cx.saturating_sub(1)..(cx + 2).min(cw)).map(move |x| y * cw + x))
+                .map(|k| cells[k])
+                .min_by(|a, b| off(a, &f[i]).total_cmp(&off(b, &f[i])))
+                .unwrap();
+            if off(&best, &f[i]) < 0.035 { (best, false) } else { (cells[cy * cw + cx], true) }
+        })
+        .collect();
+    // The corner of a button has no cell of its own colour. Its background grows in from the pixels beside it.
+    // Each step compares with the colour it started from, so it cannot walk into soft letter edges.
+    let mut todo: Vec<usize> = (0..w * h).filter(|i| !near[*i].1).collect();
+    while let Some(i) = todo.pop() {
+        let own = near[i].0;
+        for (ok, k) in [(i % w > 0, i.wrapping_sub(1)), (i % w + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < w * h, i + w)] {
+            if ok && near[k].1 && off(&own, &f[k]) < 0.035 {
+                near[k] = (own, false);
+                todo.push(k);
+            }
+        }
+    }
+    let (dx, dy) = ((r.x - wide.x) as usize, (r.y - wide.y) as usize);
+    let out: Vec<_> = (0..r.w as usize * r.h as usize)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % r.w as usize + dx, i / r.w as usize + dy);
+            // Soft letter edges are almost background, so go two pixels further.
+            let text = (y.saturating_sub(2)..(y + 3).min(h)).any(|v| (x.saturating_sub(2)..(x + 3).min(w)).any(|u| near[v * w + u].1));
+            if text { near[y * w + x].0 } else { f[y * w + x] }
+        })
+        .collect();
+    to_image(r.w, r.h, &out, hdr)
+}
+/// The two ends of the even area around `p`, up and down or left and right.
+pub fn measure(base: &Image, p: P, vertical: bool) -> Option<(P, P)> {
+    let (x, y) = (p.0.floor() as i32, p.1.floor() as i32);
+    if x < 0 || y < 0 || x >= base.w || y >= base.h {
+        return None;
+    }
+    let own = base.at(x, y);
+    let same = |x: i32, y: i32| {
+        let q = base.at(x, y);
+        (0..4).all(|c| q[c].abs_diff(own[c]) <= 12)
+    };
+    let (at, size) = if vertical { (y, base.h) } else { (x, base.w) };
+    let ok = |v: i32| if vertical { same(x, v) } else { same(v, y) };
+    let from = (0..at).rev().take_while(|v| ok(*v)).last().unwrap_or(at) as f32;
+    let to = (at + 1..size).take_while(|v| ok(*v)).last().unwrap_or(at) as f32 + 1.0;
+    let m = if vertical { x } else { y } as f32 + 0.5;
+    Some(if vertical { ((m, from), (m, to)) } else { ((from, m), (to, m)) })
+}
+fn ruler(c: &Canvas, a: &Ann) {
+    let s = &a.style;
+    let (p, q) = (a.pts[0], a.pts[1]);
+    let d = dist(p, q);
+    let u = if d > 0.0 { ((q.0 - p.0) / d, (q.1 - p.1) / d) } else { (1.0, 0.0) };
+    let half = s.width / 2.0;
+    // The line stays inside the measured distance.
+    let (e, f) = ((p.0 + u.0 * half, p.1 + u.1 * half), (q.0 - u.0 * half, q.1 - u.1 * half));
+    c.line(e, f, s.width, s.color);
+    let bar = 4.0 + s.width * 1.5;
+    for v in [e, f] {
+        c.line((v.0 - u.1 * bar, v.1 + u.0 * bar), (v.0 + u.1 * bar, v.1 - u.0 * bar), s.width, s.color);
+    }
+    let font = Font { size: s.size, weight: 600, ..s.font() };
+    let text = format!("{d:.0} px");
+    let (tw, th) = c.gpu.measure(&text, &font);
+    let (w, h) = (tw + s.size * 0.9, th + s.size * 0.3);
+    let m = a.mid();
+    // On the line when there is space, else next to it.
+    let room = d > if u.0.abs() > u.1.abs() { w } else { h } + bar * 2.0;
+    let side = if room { 0.0 } else { bar + 4.0 };
+    let (x, y) = if u.0.abs() > u.1.abs() { (m.0 - w / 2.0, m.1 - if room { h / 2.0 } else { side + h }) } else { (m.0 + if room { -w / 2.0 } else { side }, m.1 - h / 2.0) };
+    let r = RectF::new(x, y, w, h);
+    c.rrect(r, h * 0.28, s.color);
+    c.text(&text, r, &font, if luma(s.color) > 0.6 { rgb(0x1c1c1e) } else { rgb(0xffffff) }, Align::Center);
 }
 
 fn arrow(c: &Canvas, a: &Ann) {
@@ -607,6 +771,7 @@ fn body(c: &Canvas, base: &Image, a: &Ann, cache: &Cache, skip_text: bool, b: Re
             c.stroke_geo(&g, s.width, s.dash, false, s.color);
         }
         Tool::Arrow => arrow(c, a),
+        Tool::Ruler => ruler(c, a),
         Tool::Pen | Tool::Highlighter | Tool::Eraser => {
             let col = if a.tool == Tool::Highlighter { alpha(s.color, 0.33) } else { s.color };
             if a.pts.len() == 1 {
@@ -659,12 +824,12 @@ fn body(c: &Canvas, base: &Image, a: &Ann, cache: &Cache, skip_text: bool, b: Re
                 edge(&g);
             }
         }
-        Tool::Blur | Tool::Mosaic | Tool::Marker => {
+        Tool::Blur | Tool::Mosaic | Tool::Marker | Tool::Remove => {
             let r = Rect::new(b.x.round() as i32, b.y.round() as i32, b.w.round() as i32, b.h.round() as i32).intersect(&base.rect());
             if r.empty() {
                 return;
             }
-            let key = crate::ui::id((Arc::as_ptr(&base.px) as usize, r.x, r.y, r.w, r.h, a.tool, s.amount.to_bits(), s.color.map(f32::to_bits), c.hdr.map(f32::to_bits)));
+            let key = crate::ui::id((Arc::as_ptr(&base.px) as usize, r.x, r.y, r.w, r.h, a.tool, s.text_only, s.amount.to_bits(), s.color.map(f32::to_bits), c.hdr.map(f32::to_bits)));
             if let Some(bmp) = cache.get(key, base, || c.gpu.upload(&effect(base, a, r, c.hdr), c.hdr).ok()) {
                 let g = c.rrect_geometry(b, s.radius);
                 c.layer(1.0, (s.radius > 0.0).then_some(&g), || c.bitmap(&bmp, r.into(), None, 1.0, false));

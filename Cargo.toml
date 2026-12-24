@@ -45,7 +45,8 @@ opt-level = 1
 debug = false
 opt-level = 1
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "unwind"
 

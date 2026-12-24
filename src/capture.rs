@@ -4,7 +4,7 @@ use crate::img::{Image, Rect};
 use anyhow::{Context, Result, bail};
 use half::f16;
 use rayon::prelude::*;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::*;
@@ -238,9 +238,12 @@ pub struct Stream {
     hdr: Option<f32>,
 }
 impl Stream {
+    /// A stream with its own device, for a recording.
     pub fn new(src: Source, cursor: bool, hdr: Option<f32>) -> Result<Stream> {
+        Self::on(new_d3d()?, src, cursor, hdr)
+    }
+    fn on((d3d, ctx): (ID3D11Device, ID3D11DeviceContext), src: Source, cursor: bool, hdr: Option<f32>) -> Result<Stream> {
         unsafe {
-            let (d3d, ctx) = new_d3d()?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&d3d.cast::<IDXGIDevice>()?)?.cast()?;
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
             let item: GraphicsCaptureItem = match src {
@@ -365,7 +368,48 @@ impl Drop for Stream {
 }
 /// One still picture.
 pub fn grab(src: Source, cursor: bool, hdr: Option<f32>) -> Result<Image> {
-    Stream::new(src, cursor, hdr)?.next(Duration::from_millis(1500), None)?.context("Windows sent no picture for this target")
+    Stream::on(still_device()?, src, cursor, hdr)?.next(Duration::from_millis(1500), None)?.context("Windows sent no picture for this target")
+}
+/// One device for all still pictures. A new device costs about 60 ms and stays out of the way of the interface.
+fn still_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    static SHARED: Mutex<Option<(ID3D11Device, ID3D11DeviceContext)>> = Mutex::new(None);
+    let mut s = SHARED.lock().unwrap();
+    if s.as_ref().is_none_or(|d| unsafe { d.0.GetDeviceRemovedReason() }.is_err()) {
+        let d = new_d3d()?;
+        unsafe {
+            let _ = d.0.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        }
+        *s = Some(d);
+    }
+    Ok(s.clone().unwrap())
+}
+/// Copy a monitor with GDI. It takes a few milliseconds, but it has no HDR and no cursor.
+fn copy_screen(r: Rect) -> Option<Image> {
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: r.w, biHeight: -r.h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let mut out = None;
+        if let Ok(dib) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, dib.into());
+            if BitBlt(dc, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY).is_ok() {
+                let _ = GdiFlush();
+                let src = std::slice::from_raw_parts(bits.cast::<u32>(), r.w as usize * r.h as usize);
+                let mut px = vec![0u8; src.len() * 4];
+                px.par_chunks_mut(1 << 16).zip(src.par_chunks(1 << 14)).for_each(|(o, s)| o.chunks_exact_mut(4).zip(s).for_each(|(o, s)| o.copy_from_slice(&(s | 0xff00_0000).to_le_bytes())));
+                // A program that owns the screen gives a black copy.
+                if src.par_iter().any(|p| p & 0xff_ffff != 0) {
+                    out = Some(Image::new(r.w, r.h, px));
+                }
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(dib.into());
+        }
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        out
+    }
 }
 /// Every monitor at the same moment.
 pub fn grab_monitors(mons: &[Monitor], cursor: bool) -> Vec<Result<Image>> {
@@ -374,6 +418,9 @@ pub fn grab_monitors(mons: &[Monitor], cursor: bool) -> Vec<Result<Image>> {
             .iter()
             .map(|m| {
                 s.spawn(move || {
+                    if let Some(i) = if cursor || m.hdr.is_some() { None } else { copy_screen(m.rect) } {
+                        return Ok(i);
+                    }
                     crate::gfx::com_init();
                     grab(Source::Monitor(m.handle), cursor, m.hdr)
                 })

@@ -132,28 +132,6 @@ impl Image {
         Self { w, h, px: Arc::new(px), hdr: Some(Arc::new(hdr)) }
     }
 
-    /// Fill round corners with the pixels next to them, row by row.
-    pub fn square_corners(&mut self, radius: f32) {
-        fn fill<T: Copy>(v: &mut [T], w: usize, h: usize, radius: f32) {
-            for i in 0..(radius.ceil() as usize).min(h / 2) {
-                let d = radius - i as f32 - 0.5;
-                // Two more pixels, to step over the soft edge.
-                let n = ((radius - (radius * radius - d * d).max(0.0).sqrt()).ceil() as usize + 2).min(w / 2);
-                for y in [i, h - 1 - i] {
-                    let row = &mut v[y * w * 4..(y + 1) * w * 4];
-                    for x in 0..n {
-                        row.copy_within(n * 4..n * 4 + 4, x * 4);
-                        row.copy_within((w - 1 - n) * 4..(w - n) * 4, (w - 1 - x) * 4);
-                    }
-                }
-            }
-        }
-        let (w, h) = (self.w as usize, self.h as usize);
-        fill(Arc::make_mut(&mut self.px).as_mut_slice(), w, h, radius);
-        if let Some(f) = &mut self.hdr {
-            fill(Arc::make_mut(f).as_mut_slice(), w, h, radius);
-        }
-    }
     pub fn crop(&self, r: Rect) -> Image {
         let r = r.intersect(&self.rect());
         if r == self.rect() {
@@ -176,6 +154,14 @@ impl Image {
     }
 
     /// Copy `src` into self at x,y without blending.
+    pub fn over_white(&self) -> Image {
+        if self.px.par_chunks_exact(4).all(|p| p[3] == 255) {
+            return self.clone();
+        }
+        // The pixels are premultiplied.
+        let px = self.px.par_chunks_exact(4).flat_map_iter(|p| [0, 1, 2, 3].map(|c| if c == 3 { 255 } else { p[c].saturating_add(255 - p[3]) })).collect();
+        Image::new(self.w, self.h, px)
+    }
     pub fn blit(&mut self, src: &Image, x: i32, y: i32) {
         let d = Rect::new(x, y, src.w, src.h).intersect(&self.rect());
         if d.empty() {
@@ -294,6 +280,8 @@ impl Image {
             "tif" | "tiff" => GUID_ContainerFormatTiff,
             _ => GUID_ContainerFormatPng,
         };
+        // These formats have no transparency, and black corners look like an error.
+        let flat = if fmt == GUID_ContainerFormatJpeg || fmt == GUID_ContainerFormatBmp { self.over_white() } else { self.clone() };
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).with_context(|| format!("Cannot create {}", d.display()))?;
         }
@@ -302,7 +290,7 @@ impl Image {
             unsafe {
                 let s = wic().CreateStream()?;
                 s.InitializeFromFilename(&HSTRING::from(tmp.as_path()), GENERIC_WRITE.0)?;
-                self.encode_to(&s, &fmt)?;
+                flat.encode_to(&s, &fmt)?;
             }
             Ok(())
         })();

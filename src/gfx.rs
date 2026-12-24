@@ -142,6 +142,26 @@ pub fn com_init() {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 }
+/// Give back the memory that only open windows need.
+pub fn rest() {
+    if let Some(g) = GPU.with_borrow(|g| g.clone()) {
+        g.svgs.borrow_mut().clear();
+        g.formats.borrow_mut().clear();
+        unsafe {
+            g.d2d.ClearResources(0);
+            if let Ok(d) = g.dxgi.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+        }
+    }
+    unsafe {
+        use windows::Win32::System::{Memory::*, Threading::*};
+        if let Ok(h) = GetProcessHeap() {
+            HeapCompact(h, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 /// Run a job on a new thread that may use Direct3D and WIC.
 /// Both must go before the thread ends: Windows frees thread data under the loader lock,
 /// and the graphics driver waits for that same lock when it stops its own threads.
@@ -212,6 +232,8 @@ impl Gpu {
             let (d3d, _) = new_d3d()?;
             d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true).ok().ok();
             let dxgi: IDXGIDevice = d3d.cast()?;
+            // One frame in the queue, so the picture follows the hand.
+            let _ = dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1);
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateDevice(&dxgi)?;
             let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?.cast()?;
@@ -654,7 +676,7 @@ icons! {
     "arrow_selector_tool" "blur_on" "center_focus_strong" "check" "circle" "circle_fill1" "close" "counter_1" "crop_square"
     "dark_mode" "delete" "edit" "fit_screen" "grid_view" "horizontal_rule" "ink_highlighter" "keyboard_arrow_down" "light_mode"
     "more_horiz" "north_east" "open_in_full" "palette" "push_pin" "radio_button_checked" "rectangle" "rectangle_fill1" "redo"
-    "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "swap_vert" "play" "pause" "text_fields"
+    "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "swap_vert" "ruler_h" "ruler_v" "add_capture" "remove" "hide_text" "play" "pause" "text_fields"
     "trending_up" "undo" "chat_bubble" "content_cut" "crop" "image" "mood" "ads_click" "ink_eraser" "lens_blur" "zoom_in"
     "content_copy" "clone" "auto_fix_high" "tune" "folder_open" "mic" "volume_up" "stop" "flip"
     "rotate_right" "rotate_left" "format_bold" "format_italic" "format_align_left" "format_align_center" "format_align_right"

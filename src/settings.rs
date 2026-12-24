@@ -396,7 +396,7 @@ impl Settings {
             // The picture edge, then the app inside it.
             let shot = RectF::new(b.cx() - 70.0, b.cy() - 42.0, 140.0, 84.0);
             let app = if only { shot } else { shot.inset(13.0) };
-            let rad = if only { 0.0 } else { 5.0 };
+            let rad = 5.0;
             if !only {
                 c.fill(shot, if t.dark { rgb(0) } else { rgb(0xffffff) });
             }

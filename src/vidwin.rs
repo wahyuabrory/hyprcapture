@@ -1,7 +1,7 @@
 //! A small editor for recordings: trim, speed, sound, format. The source file never changes.
 use crate::capture::{cursor_pos, monitors};
 use crate::config::*;
-use crate::editor::{TOP, window_theme};
+use crate::editor::{TOP, readout, window_theme};
 use crate::gfx::*;
 use crate::i18n::tr;
 use crate::img::{Image, Rect};
@@ -625,9 +625,9 @@ impl VidWin {
                 break;
             }
             end -= w;
-            c.fill(RectF::new(end, TOP / 2.0 - 14.0, 1.0, 28.0), t.border);
-            c.text(&v, RectF::new(end + 14.0, TOP / 2.0 - 18.0, w, 18.0), &Font { weight: 500, ..ui_font(13.0) }, t.ink, Align::Left);
-            c.text(&n, RectF::new(end + 14.0, TOP / 2.0, w, 17.0), &ui_font(12.0), t.muted, Align::Left);
+            c.fill(RectF::new(end, TOP / 2.0 - 10.0, 1.0, 20.0), t.border);
+            c.text(&v, RectF::new(end + 14.0, TOP / 2.0 - 16.0, w, 16.0), &readout(), t.ink, Align::Left);
+            c.text(&n, RectF::new(end + 14.0, TOP / 2.0 - 1.0, w, 15.0), &ui_font(11.0), t.muted, Align::Left);
         }
     }
     fn toggle_sound(&mut self) {

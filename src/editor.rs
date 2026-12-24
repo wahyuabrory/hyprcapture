@@ -30,6 +30,8 @@ pub enum Act {
     Reselect,
     Open,
     New,
+    /// Capture another area onto this canvas.
+    Add,
     /// Start a scrolling capture of the same area.
     Scroll,
 }
@@ -90,11 +92,9 @@ type Choice = (Tool, &'static str, &'static str, &'static str, u8);
 /// The zoom levels of the wheel and the keys.
 const ZOOMS: [f32; 14] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 /// Height of the bar at the top of an editor window.
-pub const TOP: f32 = 64.0;
+pub const TOP: f32 = 44.0;
 /// The order of the groups in that bar. The other tools are in its menu.
-const BAR: [usize; 8] = [0, 2, 4, 5, 1, 6, 3, 8];
-/// Space for the strip under a picture that fills the window.
-const STRIP: f32 = 68.0;
+const BAR: [usize; 9] = [0, 2, 4, 5, 1, 6, 3, 9, 8];
 const INKS: [u32; 7] = [0xff5252, 0xff9f1c, 0xffd43b, 0x30d158, 0x2f6bff, 0xffffff, 0x1c1c1e];
 /// One strip button per group. The button shows the last used choice.
 const GROUPS: &[&[Choice]] = &[
@@ -124,6 +124,8 @@ const GROUPS: &[&[Choice]] = &[
     &[
         (Tool::Mosaic, "blur_on", "Mosaic", "P", 0),
         (Tool::Blur, "lens_blur", "Blur", "B", 0),
+        (Tool::Remove, "remove", "Remove an object", "G", 0),
+        (Tool::Remove, "hide_text", "Hide text", "Shift+G", 1),
         (Tool::Magnify, "zoom_in", "Magnify", "M", 0),
         (Tool::Spotlight, "center_focus_strong", "Spotlight", "S", 0),
     ],
@@ -134,6 +136,7 @@ const GROUPS: &[&[Choice]] = &[
         (Tool::Clone, "clone", "Clone area", "D", 0),
     ],
     &[(Tool::Crop, "crop", "Crop", "C", 0), (Tool::CutOut, "content_cut", "Cut out", "U", 0)],
+    &[(Tool::Ruler, "ruler_v", "Vertical ruler", "\u{2191}", 0), (Tool::Ruler, "ruler_h", "Horizontal ruler", "\u{2192}", 1)],
 ];
 const PALETTE: [u32; 12] = [0xff5252, 0xff9f1c, 0xffd43b, 0x30d158, 0x22c1c3, 0x2f6bff, 0xec4899, 0x8b5e3c, 0xffffff, 0xa1a1aa, 0x52525b, 0x1c1c1e];
 const EMOJI: &str = "👍 👎 👌 👏 🙏 💪 👀 👉 👈 👆 👇 ✌️ 😀 😂 😅 😊 😍 😎 🤔 😮 😢 😡 🥳 😴 ✅ ❌ ❓ ❗ ⚠️ 🚫 ⭐ 🔥 💡 🎯 🚀 🎉 ❤️ 💔 💯 📌 📍 🔒 🔓 🔍 🐛 🛠️ ⚙️ 📎 1️⃣ 2️⃣ 3️⃣ 4️⃣ 5️⃣ ➡️ ⬅️ ⬆️ ⬇️ 🔄 ⏰ 📷";
@@ -153,7 +156,8 @@ pub struct Editor {
     pub theme: Theme,
     pub zoom: f32,
     pub pan: P,
-    goal: Option<(f32, P, f32, P, std::time::Instant)>,
+    /// While the view moves: what the screen shows, and when it was drawn. It follows `zoom` and `pan`.
+    goal: Option<(f32, P, std::time::Instant)>,
     /// Window area for the canvas, physical pixels.
     pub area: RectF,
     sel: Option<u64>,
@@ -187,8 +191,6 @@ pub struct Editor {
     pub in_place: bool,
     /// Where an in-place picture sits at 100%.
     home: P,
-    /// Part of a wheel step that is not used yet.
-    wheel: f32,
     pub can_scroll: bool,
     pub hdr: Option<f32>,
     pub show_save: bool,
@@ -243,7 +245,6 @@ impl Editor {
             spot: rgb(0xffffff),
             in_place: false,
             home: (0.0, 0.0),
-            wheel: 0.0,
             can_scroll: false,
             hdr: None,
             show_save: true,
@@ -259,19 +260,24 @@ impl Editor {
 
     // ---- view ----
     fn view(&self) -> (f32, P) {
-        match self.goal {
-            Some((z0, p0, z1, p1, t)) => {
-                let k = ease(t.elapsed().as_secs_f32() / 0.18);
-                (z0 + (z1 - z0) * k, (p0.0 + (p1.0 - p0.0) * k, p0.1 + (p1.1 - p0.1) * k))
-            }
-            None => (self.zoom, self.pan),
-        }
+        self.goal.map_or((self.zoom, self.pan), |g| (g.0, g.1))
     }
-    /// Animate the view to a new zoom and pan.
+    /// Move the view to a new zoom and pan. A new call only changes the target, so a row of wheel steps is one motion.
     pub fn glide(&mut self, zoom: f32, pan: P) {
         let (z, p) = self.view();
-        self.goal = Some((z, p, zoom, pan, std::time::Instant::now()));
+        let since = self.goal.map_or_else(std::time::Instant::now, |g| g.2);
+        self.goal = Some((z, p, since));
         (self.zoom, self.pan) = (zoom, pan);
+    }
+    /// Go a part of the way to the target. Returns true while the view moves.
+    fn follow(&mut self) -> bool {
+        let Some((z, p, since)) = self.goal else { return false };
+        let k = 1.0 - (-since.elapsed().as_secs_f32().min(0.05) / 0.045).exp();
+        let z = z + (self.zoom - z) * k;
+        let p = (p.0 + (self.pan.0 - p.0) * k, p.1 + (self.pan.1 - p.1) * k);
+        let near = (z / self.zoom - 1.0).abs() < 0.0004 && (p.0 - self.pan.0).abs() + (p.1 - self.pan.1).abs() < 0.4;
+        self.goal = if near { None } else { Some((z, p, std::time::Instant::now())) };
+        !near
     }
     fn frame_rect(&self) -> RectF {
         let (w, h, at) = self.doc.backdrop.frame(self.doc.base.w as f32, self.doc.base.h as f32);
@@ -306,40 +312,42 @@ impl Editor {
         }
         RectF::new(self.area.x + 24.0, self.area.y + 24.0, self.area.w - 48.0, self.area.h - 48.0 - 84.0)
     }
-    /// Keep the picture in the window: centred on an axis where it fits, without empty space where it does not.
+    /// The user can move the picture freely, but a part of it stays in the window.
     fn settle(&self, z: f32, pan: P) -> P {
         if self.in_place && z == 1.0 {
             return self.home;
         }
         let (r, a) = (self.frame_rect(), self.room());
-        // The bar is TOP high in DIP, so the area starts at that many pixels.
-        let strip = if self.in_place { 0.0 } else { self.area.y / TOP * STRIP };
-        let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32, strip: f32| {
+        let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32| {
             let (at, size) = (at * z, size * z);
-            if self.in_place && size <= len {
-                return pan.clamp(lo - at, lo + len - size - at);
-            }
-            let first = lo + ((len - size) / 2.0).max(0.0) - at;
-            // The user can scroll the lower edge out from under the strip.
-            pan.clamp((lo + len - strip - size - at).min(first), first)
+            let keep = size.min(len) * 0.3;
+            let pan = pan.clamp(lo + keep - size - at, lo + len - keep - at);
+            // Whole pixels at 100%, so the picture is sharp.
+            if z == 1.0 { pan.round() } else { pan }
         };
-        (axis(pan.0, r.x, r.w, a.x, a.w, 0.0), axis(pan.1, r.y, r.h, a.y, a.h, strip))
+        (axis(pan.0, r.x, r.w, a.x, a.w), axis(pan.1, r.y, r.h, a.y, a.h))
+    }
+    /// The largest zoom that shows the full picture, and the place for it.
+    fn fitted(&self, most: f32) -> (f32, P) {
+        let (r, a) = (self.frame_rect(), self.room());
+        let z = (a.w / r.w).min(a.h / r.h).clamp(0.01, 1.0).min(most);
+        (z, ((a.cx() - (r.x + r.w / 2.0) * z).round(), (a.cy() - (r.y + r.h / 2.0) * z).round()))
     }
     pub fn fit(&mut self, animate: bool) {
         let r = self.frame_rect();
-        let a = self.room();
         if self.in_place && r.w <= self.area.w && r.h <= self.area.h {
             return self.glide(1.0, self.home);
         }
-        let z = (a.w / r.w).min(a.h / r.h).clamp(0.01, 1.0);
-        let pan = (a.cx() - (r.x + r.w / 2.0) * z, a.cy() - (r.y + r.h / 2.0) * z);
+        let (z, pan) = self.fitted(1.0);
         if animate { self.glide(z, pan) } else { (self.zoom, self.pan, self.goal) = (z, pan, None) }
     }
     /// Zoom and keep the point of the picture that is under `at` there.
     fn zoom_to(&mut self, at: P, z: f32) {
         let (z0, p) = self.view();
         let k = z / z0;
-        let pan = self.settle(z, (at.0 - (at.0 - p.0) * k, at.1 - (at.1 - p.1) * k));
+        let (small, middle) = self.fitted(z);
+        // A picture that fits again goes back to the middle.
+        let pan = if !self.in_place && small == z && z < self.zoom { middle } else { self.settle(z, (at.0 - (at.0 - p.0) * k, at.1 - (at.1 - p.1) * k)) };
         self.glide(z, pan);
     }
     /// Go to the next fixed zoom level.
@@ -465,6 +473,7 @@ impl Editor {
             (Tool::Rect, 0) => s.radius = 0.0,
             (Tool::Rect | Tool::Ellipse, 2) => s.fill = s.color,
             (Tool::Arrow, 2 | 3) => s.arrow = 2,
+            (Tool::Remove, n) => s.text_only = n == 1,
             (Tool::Arrow, _) if s.arrow == 2 => s.arrow = 0,
             _ => {}
         }
@@ -545,7 +554,7 @@ impl Editor {
         if a.tool.curved() {
             v.push((Drag::Handle(0), a.pts[0]));
             v.push((Drag::Handle(1), a.pts[1]));
-            if a.style.arrow != 1 || a.tool == Tool::Line {
+            if a.tool != Tool::Ruler && (a.style.arrow != 1 || a.tool == Tool::Line) {
                 v.push((Drag::Curve, a.curve.unwrap_or(a.mid())));
             }
         } else {
@@ -624,29 +633,23 @@ impl Editor {
                         t.edit.select_word();
                     }
                 }
+                self.double_drag();
             }
             Ev::Wheel(dx, dy) => {
                 if ctrl() {
-                    if self.wheel * dy < 0.0 {
-                        self.wheel = 0.0;
+                    // A mouse sends whole steps, a pinch sends many small parts.
+                    let mut z = (self.zoom * (dy * 0.24).exp()).clamp(0.1, 16.0);
+                    if dy.abs() >= 1.0 && (self.zoom - 1.0) * (z - 1.0) < 0.0 {
+                        z = 1.0;
                     }
-                    self.wheel += dy;
-                    while self.wheel.abs() >= 1.0 {
-                        self.zoom_step(self.mouse, self.wheel > 0.0);
-                        self.wheel -= self.wheel.signum();
-                    }
+                    self.zoom_to(self.mouse, z);
                 } else {
                     // A horizontal wheel counts to the right, a vertical wheel counts up.
                     let (x, y) = if shift() { (dy - dx, 0.0) } else { (-dx, *dy) };
                     let step = 100.0 * scale;
                     let pan = self.settle(self.zoom, (self.pan.0 + x * step, self.pan.1 + y * step));
-                    if pan == self.pan {
-                    } else if dx.abs().max(dy.abs()) < 1.0 {
-                        // A touchpad is smooth already.
-                        (self.pan, self.goal) = (pan, None);
-                    } else {
-                        self.glide(self.zoom, pan);
-                    }
+                    // A touchpad sends small parts. The picture then stays under the fingers, with no delay.
+                    if self.goal.is_none() && dx.abs().max(dy.abs()) < 1.0 { self.pan = pan } else { self.glide(self.zoom, pan) }
                 }
             }
             Ev::Char(c) => {
@@ -661,6 +664,63 @@ impl Editor {
             Ev::KeyUp(VK_SPACE) => self.space = false,
             _ => {}
         }
+    }
+    /// A double tap that stays down moves the picture, with every tool that does not place something on a click.
+    fn double_drag(&mut self) {
+        let free = match self.drag {
+            Drag::None => self.tool == Tool::Ruler,
+            Drag::Area(..) => true,
+            Drag::New => !self.tool.texty() && self.tool != Tool::Step,
+            _ => false,
+        };
+        if !free {
+            return;
+        }
+        if self.drag == Drag::New {
+            // Take back what the two taps drew. A pen leaves a dot for each.
+            let dot = |a: &Ann, t: Tool, q: P, d: f32| a.tool == t && a.pts.iter().all(|p| dist(*p, q) < d);
+            let near = 6.0 / self.zoom;
+            for _ in 0..2 {
+                if self.doc.anns.last().is_some_and(|a| dot(a, self.tool, self.grab, near)) {
+                    self.doc.anns.pop();
+                    self.undo.pop();
+                }
+            }
+            self.sel = None;
+        }
+        self.drag = Drag::Pan;
+        self.last = self.mouse;
+    }
+    /// The distance under the pointer with the ruler.
+    fn measured(&mut self) -> Option<Ann> {
+        let (from, to) = crate::ann::measure(&self.doc.base, self.to_img(self.mouse), self.preset == 0)?;
+        let mut a = self.new_ann(Tool::Ruler, from);
+        a.pts = vec![from, to];
+        Some(a)
+    }
+    /// Make the canvas larger and put another picture on it, at the right or below.
+    pub fn add_capture(&mut self, img: Image) {
+        const GAP: i32 = 24;
+        self.finish_text();
+        let (w, h) = (self.doc.base.w, self.doc.base.h);
+        let (right, below) = ((w + GAP + img.w, h.max(img.h)), (w.max(img.w), h + GAP + img.h));
+        // Take the shape that is nearer to a screen.
+        let long = |s: (i32, i32)| (s.0 as f32 / 1.6).max(s.1 as f32);
+        let side = long(right) <= long(below);
+        let (nw, nh) = if side { right } else { below };
+        if nw > crate::img::MAX_SIDE || nh > crate::img::MAX_SIDE || nw as i64 * nh as i64 > crate::img::MAX_PIXELS {
+            return self.say(tr("This size is not supported"));
+        }
+        self.keep();
+        let mut out = Image::filled(nw, nh, [255; 4]);
+        // Transparent corners of a window show the canvas.
+        for (p, x, y) in [(&self.doc.base, 0, 0), (&img, if side { w + GAP } else { 0 }, if side { 0 } else { h + GAP })] {
+            out.blit(&p.over_white(), x, y);
+        }
+        self.doc.replace(out, |p| p);
+        self.live = None;
+        self.sel = None;
+        self.fit(true);
     }
     fn pressed(&mut self, b: Btn, scale: f32) {
         let p = self.mouse;
@@ -714,10 +774,20 @@ impl Editor {
         }
         self.sel = None;
         match self.tool {
-            Tool::Select => {}
+            // Nothing under the pointer: the drag moves the picture.
+            Tool::Select => self.drag = Drag::Pan,
             Tool::Crop | Tool::CutOut | Tool::Clone => self.drag = Drag::Area(q, q),
             Tool::Image | Tool::Emoji | Tool::Cursor => self.tool = Tool::Select,
             Tool::Text if was_typing => {}
+            Tool::Ruler => {
+                if let Some(a) = self.measured() {
+                    // The second click of a double click measures the same.
+                    if self.doc.anns.last().is_none_or(|b| b.tool != Tool::Ruler || b.pts != a.pts) {
+                        self.keep();
+                        self.doc.anns.push(a);
+                    }
+                }
+            }
             t => {
                 self.keep();
                 let mut a = self.new_ann(t, q);
@@ -1084,6 +1154,8 @@ impl Editor {
                     self.fx = None;
                 } else if self.sel.is_some() {
                     self.sel = None;
+                } else if self.tool == Tool::Ruler {
+                    self.pick(Tool::Select, 0);
                 } else {
                     self.acts.push(Act::Cancel);
                 }
@@ -1103,6 +1175,7 @@ impl Editor {
                     a.shift(dx, dy);
                 }
             }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => self.pick(Tool::Ruler, matches!(k, VK_LEFT | VK_RIGHT) as u8),
             VK_HOME => self.order(2),
             VK_END => self.order(-2),
             VK_PRIOR => self.order(1),
@@ -1180,10 +1253,7 @@ impl Editor {
     // ---- painting ----
     /// Draw the picture, its marks and the selection. Returns true while something moves.
     pub fn paint_canvas(&mut self, c: &Canvas, s: f32) -> bool {
-        let moving = self.goal.is_some_and(|g| g.4.elapsed().as_secs_f32() < 0.18);
-        if !moving {
-            self.goal = None;
-        }
+        let moving = self.follow();
         let (z, pan) = self.view();
         let d = self.display();
         let has_alpha = self.doc.backdrop.on && self.doc.backdrop.clear || self.doc.base.at(0, 0)[3] < 255;
@@ -1237,6 +1307,11 @@ impl Editor {
             }
             if self.live.as_ref().is_some_and(|l| l.finished) {
                 self.live = None;
+            }
+        }
+        if self.tool == Tool::Ruler && self.sel.is_none() && self.drag == Drag::None && self.live.is_none() && self.area.has(self.mouse) {
+            if let Some(a) = self.measured() {
+                c.with(m, || crate::ann::draw(c, &self.doc.base, &a, &self.cache, false));
             }
         }
         if self.drag == Drag::New && !self.selected().is_some_and(|a| a.tool.boxed()) || self.fx.is_some() {
@@ -1557,12 +1632,12 @@ impl Editor {
 
         let info = self.info(c);
         let info_w = info.iter().map(|i| i.2).sum::<f32>() + 8.0;
-        let (actions, tools) = (3.0 * 36.0 + 2.0 * 7.0, (BAR.len() + 1) as f32 * 38.0);
+        let (actions, tools) = (4.0 * 36.0 + 3.0 * 7.0, (BAR.len() + 1) as f32 * 38.0);
         // A narrow window loses the readouts.
         let show_info = 14.0 + actions + 20.0 + tools + info_w <= bar.w;
         let mut x = 14.0;
         let y = (TOP - 36.0) / 2.0;
-        for (i, (icon, tip, act)) in [("content_copy", format!("{} (Ctrl+C)", tr("Copy image")), Act::Copy), ("save", format!("{} (Ctrl+S)", tr("Save")), Act::Save), ("push_pin", format!("{} (Ctrl+P)", tr("Pin")), Act::Pin)].into_iter().enumerate() {
+        for (i, (icon, tip, act)) in [("content_copy", format!("{} (Ctrl+C)", tr("Copy image")), Act::Copy), ("save", format!("{} (Ctrl+S)", tr("Save")), Act::Save), ("push_pin", format!("{} (Ctrl+P)", tr("Pin")), Act::Pin), ("add_capture", tr("Add a capture"), Act::Add)].into_iter().enumerate() {
             if i > 0 {
                 c.fill(RectF::new(x + 3.0, bar.cy() - 9.0, 1.0, 18.0), t.border);
                 x += 7.0;
@@ -1696,16 +1771,15 @@ impl Editor {
     }
     /// The readouts at the right of the bar: value, name, width.
     fn info(&self, c: &Canvas) -> Vec<(String, String, f32)> {
-        let zoom = self.goal.map_or(self.zoom, |g| g.2);
         [
             (hex(self.spot).to_uppercase(), tr("Tab to copy"), 62.0, "#DDDDDD"),
             (format!("{} \u{d7} {}", self.doc.base.w, self.doc.base.h), tr("Image size"), 30.0, "0000 \u{d7} 0000"),
-            (format!("{:.0}%", zoom * 100.0), tr("Zoom"), 30.0, "0000%"),
+            (format!("{:.0}%", self.zoom * 100.0), tr("Zoom"), 30.0, "0000%"),
         ]
         .into_iter()
         .map(|(v, n, pad, widest)| {
             // A fixed width, so the bar stays still while the values change.
-            let w = c.gpu.measure(widest, &readout()).0.max(c.gpu.measure(&v, &readout()).0).max(c.gpu.measure(&n, &ui_font(12.0)).0);
+            let w = c.gpu.measure(widest, &readout()).0.max(c.gpu.measure(&v, &readout()).0).max(c.gpu.measure(&n, &ui_font(11.0)).0);
             (v, n, w.ceil() + pad)
         })
         .collect()
@@ -1714,16 +1788,16 @@ impl Editor {
         let t = self.theme;
         let mut x = bar.r() - info.iter().map(|i| i.2).sum::<f32>();
         for (i, (v, n, w)) in info.iter().enumerate() {
-            let at = if i == 0 { x + 40.0 } else { x + 15.0 };
+            let at = if i == 0 { x + 36.0 } else { x + 15.0 };
             if i == 0 {
                 let p = (x + 20.0, bar.cy());
-                c.circle(p, 10.0, self.spot);
-                c.ring(p, 9.5, 1.0, mix(t.ink, t.surface, 0.3));
+                c.circle(p, 8.0, self.spot);
+                c.ring(p, 7.5, 1.0, mix(t.ink, t.surface, 0.3));
             } else {
-                c.fill(RectF::new(x, bar.cy() - 14.0, 1.0, 28.0), t.border);
+                c.fill(RectF::new(x, bar.cy() - 10.0, 1.0, 20.0), t.border);
             }
-            c.text(v, RectF::new(at, bar.cy() - 18.0, *w, 18.0), &readout(), t.ink, Align::Left);
-            c.text(n, RectF::new(at, bar.cy(), *w, 17.0), &ui_font(12.0), t.muted, Align::Left);
+            c.text(v, RectF::new(at, bar.cy() - 16.0, *w, 16.0), &readout(), t.ink, Align::Left);
+            c.text(n, RectF::new(at, bar.cy() - 1.0, *w, 15.0), &ui_font(11.0), t.muted, Align::Left);
             x += w;
         }
     }
@@ -1832,7 +1906,7 @@ impl Editor {
                         match i {
                             0 => crate::editwin::ask_image(w.hwnd.0 as isize),
                             1 => self.paste(),
-                            _ => crate::editwin::ask_screen(w.hwnd.0 as isize),
+                            _ => crate::editwin::ask_screen(w.hwnd.0 as isize, |e, i| e.insert_image(i, Tool::Image, None)),
                         }
                     }
                 }
@@ -1899,7 +1973,7 @@ impl Editor {
     fn style_rows(&self) -> usize {
         let t = self.subject();
         let dash = t.stroke() && !matches!(t, Tool::Highlighter | Tool::Eraser);
-        let radius = matches!(t, Tool::Rect | Tool::Balloon | Tool::Image | Tool::Clone | Tool::Magnify | Tool::Blur | Tool::Mosaic | Tool::Spotlight | Tool::Marker);
+        let radius = matches!(t, Tool::Rect | Tool::Balloon | Tool::Image | Tool::Clone | Tool::Magnify | Tool::Blur | Tool::Mosaic | Tool::Remove | Tool::Spotlight | Tool::Marker);
         let n = t.stroke() as usize
             + dash as usize
             + radius as usize
@@ -2032,7 +2106,7 @@ impl Editor {
             ui.toggle(c, row(), &t, &tr("Ellipse"), &mut e);
             s.ellipse = e;
         }
-        if matches!(tool, Tool::Rect | Tool::Balloon | Tool::Image | Tool::Clone | Tool::Magnify | Tool::Blur | Tool::Mosaic | Tool::Spotlight | Tool::Marker) {
+        if matches!(tool, Tool::Rect | Tool::Balloon | Tool::Image | Tool::Clone | Tool::Magnify | Tool::Blur | Tool::Mosaic | Tool::Remove | Tool::Spotlight | Tool::Marker) {
             ui.slider(c, row(), &t, &tr("Corner radius"), &mut s.radius, 0.0, 80.0, 1.0);
         }
         let mut o = s.opacity * 100.0;
@@ -2281,8 +2355,8 @@ impl Drop for Editor {
     }
 }
 
-fn readout() -> Font {
-    Font { weight: 500, ..ui_font(13.0) }
+pub fn readout() -> Font {
+    Font { weight: 500, ..ui_font(12.5) }
 }
 /// The theme of editor windows: light, until the user selects the other one in an editor.
 pub fn window_theme() -> Theme {

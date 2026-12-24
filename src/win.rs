@@ -315,6 +315,15 @@ impl Window {
     }
 }
 
+const REST: usize = 77;
+extern "system" fn rest(h: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(Some(h), id);
+    }
+    if WINDOWS.with_borrow(|w| w.is_empty()) {
+        crate::gfx::rest();
+    }
+}
 fn entry(h: HWND) -> Option<Entry> {
     WINDOWS.with_borrow(|m| m.get(&(h.0 as isize)).cloned())
 }
@@ -530,6 +539,10 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(e) = WINDOWS.with_borrow_mut(|m| m.remove(&(h.0 as isize))) {
                     e.0.surface.borrow_mut().take();
                     defer(move || drop(e));
+                    // The last window is gone: give the memory back soon, but not between two captures.
+                    if host() != h {
+                        SetTimer(Some(host()), REST, 2000, Some(rest));
+                    }
                 }
                 DefWindowProcW(h, m, wp, lp)
             }

@@ -72,7 +72,10 @@ impl View for Pin {
             if let Some(b) = &self.bmp {
                 c.bitmap(b, RectF::new(EDGE, EDGE, ww - 2.0 * EDGE, wh - 2.0 * EDGE), None, 1.0, self.zoom != 1.0);
             }
-            c.frame(RectF::new(0.5, 0.5, ww - 1.0, wh - 1.0), 0.0, 1.0, alpha(rgb(0x8a8a90), 0.7));
+            // A window with round corners has its own shape.
+            if self.img.at(0, 0)[3] == 255 {
+                c.frame(RectF::new(0.5, 0.5, ww - 1.0, wh - 1.0), 0.0, 1.0, alpha(rgb(0x8a8a90), 0.7));
+            }
             a = ui.frame(c, self.scale, |ui, c| {
                 let h = ui.enter(id("pin bar"), self.hover, 120.0);
                 if h > 0.0 && ww / self.scale > 60.0 {

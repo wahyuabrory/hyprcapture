@@ -36,11 +36,11 @@ A cross and dashed lines show the start point of an area. Turn them off with "Cr
 
 ## Window capture without a background
 
-"App only" gives the window alone: no space, no shadow, no background and no empty corners. Turn it on in the capture toolbar, or as the default in Settings, Capture.
+"App only" gives the window alone: no space, no shadow and no background. The corners are round and transparent; JPEG and BMP show them white. Turn it on in the capture toolbar, or as the default in Settings, Capture.
 
 ## Editor keys
 
-The wheel scrolls, Shift+wheel scrolls to the side, and Ctrl+wheel zooms at the pointer. Hold Space or the middle button to drag the picture. Ctrl+0 fits the picture and Ctrl+1 shows it at 100%.
+The wheel scrolls, Shift+wheel scrolls to the side, and Ctrl+wheel zooms at the pointer. A pinch on a touchpad also zooms, and two fingers move the picture. To drag it, double tap and hold with any tool, or hold Space or the middle button. The Select tool also drags it from an empty place. Ctrl+0 fits the picture and Ctrl+1 shows it at 100%.
 An editor window has no title bar. Drag the empty part of the top bar to move it, double-click there to maximize it, and press Esc to close it. Tab copies the color under the pointer.
 
 
@@ -49,6 +49,20 @@ Ctrl+Z undo, Ctrl+Y redo, Ctrl+C copy the image, Ctrl+Shift+C copy the drawing, 
 Keys that ShareX does not have: Shift+H freehand highlighter, Shift+T live text, Shift+F effects, Q color.
 
 The options of a tool are in the strip at the bottom of the window. The other tools, the light and dark look and the picture size are in the "..." menu.
+
+### Ruler
+
+Press Up or Down to measure a height under the pointer, Left or Right to measure a width. A click puts the measurement on the picture. Esc stops.
+
+### Hide things
+
+- Mosaic (P) and Blur (B) cover an area.
+- Remove an object (G) fills an area from the colors around it. It works best on a plain background.
+- Hide text (Shift+G) removes only the text in an area and keeps the shapes behind it.
+
+### More than one capture
+
+"Add a capture" in the bar takes another area and puts it on the same canvas. "Pin" keeps a picture on top of all windows: drag it, use the wheel to change its size, and Ctrl+wheel to make it transparent.
 
 ## File Explorer
 

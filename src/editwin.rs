@@ -57,7 +57,7 @@ pub fn ask_effect_file(h: isize, param: usize) {
     });
 }
 /// Hide the editor, let the user select a part of the screen, and insert it.
-pub fn ask_screen(h: isize) {
+pub fn ask_screen(h: isize, then: fn(&mut Editor, Image)) {
     defer(move || unsafe {
         let _ = ShowWindow(hwnd(h), SW_HIDE);
         let _ = DwmFlush();
@@ -65,7 +65,7 @@ pub fn ask_screen(h: isize) {
             let _ = ShowWindow(hwnd(h), SW_SHOW);
             let _ = SetForegroundWindow(hwnd(h));
             if let Some(i) = img {
-                with_editor(h, |e| e.insert_image(i, Tool::Image, None));
+                with_editor(h, |e| then(e, i));
             }
         }));
     });
@@ -185,6 +185,7 @@ impl EditWin {
                 w.close();
                 defer(|| crate::overlay::open(crate::overlay::Request { edit: true, ..Default::default() }));
             }
+            Act::Add => ask_screen(h, |e, i| e.add_capture(i)),
             Act::Scroll => {}
         }
         w.redraw();

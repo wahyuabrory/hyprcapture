@@ -264,14 +264,17 @@ fn full(mons: &[Monitor], shots: &[Image], scope: FullScope, at: (i32, i32)) -> 
 fn compose(i: &WindowInfo, img: &Image, cfg: &Config, m: &Monitor, behind: impl FnOnce(Rect) -> Option<Image>) -> Result<(Image, Rect)> {
     let s = m.scale;
     if cfg.window_only {
-        if i.radius <= 0.0 {
+        if i.fullscreen {
             return Ok((img.clone(), i.rect));
         }
-        // Windows draws a thin border around a window with round corners.
-        let e = s.round() as i32;
-        let mut p = img.crop(img.rect().inflate(-e));
-        p.square_corners(i.radius - e as f32);
-        return Ok((p, i.rect.inflate(-e)));
+        // Windows draws a thin border around a window with round corners. Other windows get the same corners.
+        let e = if i.radius > 0.0 { s.round() as i32 } else { 0 };
+        let p = img.crop(img.rect().inflate(-e));
+        let r = RectF::new(0.0, 0.0, p.w as f32, p.h as f32);
+        let out = gpu().render(p.w, p.h, m.hdr.filter(|_| p.hdr.is_some()), |c| {
+            c.layer(1.0, Some(&c.rrect_geometry(r, i.radius.max(8.0 * s) - e as f32)), || c.image(&p, r, 1.0));
+        })?;
+        return Ok((out, i.rect.inflate(-e)));
     }
     let shadow = cfg.window_shadow == Decoration::Keep && !i.fullscreen && i.radius > 0.0;
     let edge = if cfg.window_border == Decoration::Remove && !i.fullscreen { s.round() } else { 0.0 };
@@ -674,6 +677,8 @@ impl Overlay {
                 self.leave();
                 defer(crate::editwin::open_clipboard);
             }
+            // Only editor windows have the button.
+            Act::Add => {}
             Act::Scroll => {
                 let r = self.sel;
                 let hdr = monitor_of(&self.mons, r).clone();
