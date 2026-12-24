@@ -121,7 +121,6 @@ pub fn v2(p: P) -> Vector2 {
 
 pub struct Gpu {
     pub d3d: ID3D11Device,
-    pub ctx: ID3D11DeviceContext,
     pub dxgi: IDXGIDevice,
     pub factory: ID2D1Factory1,
     pub d2d: ID2D1Device,
@@ -193,7 +192,7 @@ pub fn new_d3d() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 impl Gpu {
     fn new() -> Result<Gpu> {
         unsafe {
-            let (d3d, ctx) = new_d3d()?;
+            let (d3d, _) = new_d3d()?;
             d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true).ok().ok();
             let dxgi: IDXGIDevice = d3d.cast()?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -201,7 +200,7 @@ impl Gpu {
             let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?.cast()?;
             let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = embedded_fonts(&dwrite).map_err(|e| crate::log(&format!("Allo is not available: {e}"))).ok();
-            Ok(Gpu { d3d, ctx, dxgi, factory, d2d, dwrite, fonts, dc, svgs: Default::default(), formats: Default::default() })
+            Ok(Gpu { d3d, dxgi, factory, d2d, dwrite, fonts, dc, svgs: Default::default(), formats: Default::default() })
         }
     }
 

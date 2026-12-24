@@ -1339,15 +1339,11 @@ impl Editor {
                             let mut v = self.style().width;
                             let old = v;
                             let b = r.inset(4.0);
-                            let (hot, held, _) = ui.behave(id("width"), b, has_style && subject.stroke());
-                            if hot && ui.wheel != 0.0 {
+                            if has_style && subject.stroke() && b.has(ui.mouse) && ui.wheel != 0.0 {
                                 v = (v + ui.wheel.signum()).clamp(0.0, 100.0);
                             }
-                            if held {
-                                v = (v + (ui.mouse.0 - self.grab.0) * 0.0).clamp(0.0, 100.0);
-                            }
                             let mut txt = format!("{v:.0}");
-                            if ui.field(c, b.inset(0.0), &t, id("width f"), &mut txt, "") {
+                            if ui.field(c, b, &t, id("width"), &mut txt, "") {
                                 v = txt.trim().parse::<f32>().unwrap_or(v).clamp(0.0, 100.0);
                             }
                             if v != old {
