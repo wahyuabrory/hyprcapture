@@ -227,9 +227,6 @@ impl Ui {
         }
         *v
     }
-    pub fn reset_anim(&mut self, key: u64) {
-        self.anims.remove(&key);
-    }
 
     fn hot(&self, r: RectF) -> bool {
         r.has(self.mouse) && (self.active == 0 || self.down || self.released) && (self.in_popup || !self.shield.is_some_and(|s| s.has(self.mouse)))
@@ -247,9 +244,6 @@ impl Ui {
         self.panels.push(r);
         c.rrect(r, 8.0, alpha(t.surface, 0.97));
         c.frame(r.inset(0.5), 7.5, 1.0, t.border);
-    }
-    pub fn block(&mut self, r: RectF) {
-        self.panels.push(r);
     }
     fn tooltip(&mut self, key: u64, r: RectF, text: &str) {
         if !text.is_empty() && self.active == 0 && r.has(self.mouse) {
@@ -538,12 +532,6 @@ impl Ui {
             f(self, c);
             self.in_popup = was;
         });
-    }
-    pub fn keep_popup(&mut self) {
-        self.popup_open_frame = true;
-    }
-    pub fn pressed(&self) -> bool {
-        self.pressed
     }
     pub fn held(&self) -> bool {
         self.down

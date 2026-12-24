@@ -120,7 +120,6 @@ fn sdr_white(name: &str) -> Option<f32> {
 pub struct WindowInfo {
     pub hwnd: isize,
     pub rect: Rect,
-    pub class: String,
     pub title: String,
     pub pid: u32,
     pub exe: String,
@@ -188,7 +187,7 @@ pub fn windows(mons: &[Monitor]) -> Vec<WindowInfo> {
                     _ if style.contains(WS_THICKFRAME) || style.contains(WS_CAPTION) => 8.0,
                     _ => 0.0,
                 };
-                Some(WindowInfo { hwnd: h.0 as isize, rect, class, title, pid, exe: exe_name(pid), radius: radius * mon.scale, fullscreen })
+                Some(WindowInfo { hwnd: h.0 as isize, rect, title, pid, exe: exe_name(pid), radius: radius * mon.scale, fullscreen })
             })
             .collect()
     }

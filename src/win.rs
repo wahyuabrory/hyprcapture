@@ -256,31 +256,14 @@ impl Window {
         }
         self.redraw();
     }
-    pub fn hide(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-    }
     pub fn place(&self, r: crate::img::Rect) {
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
         }
     }
-    pub fn rect(&self) -> crate::img::Rect {
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut r);
-        }
-        crate::img::Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
-    }
     pub fn timer(&self, id: usize, ms: u32) {
         unsafe {
             SetTimer(Some(self.hwnd), id, ms, None);
-        }
-    }
-    pub fn stop_timer(&self, id: usize) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), id);
         }
     }
     pub fn close(&self) {

@@ -163,7 +163,7 @@ impl FxPanel {
                     match f {
                         None => c.text(&tr(name), RectF::new(area.x + 8.0, y + 6.0, area.w, 26.0), &ui_bold(12.0), t.muted, Align::Left),
                         Some(f) => {
-                            if ui.row(c, RectF::new(area.x, y, area.w, 27.0), t, None, &tr(name), "", false, area.has(ui.mouse)) {
+                            if ui.row(c, RectF::new(area.x, y, area.w, 27.0), t, None, &tr(name), "", false, true) && area.has(ui.mouse) {
                                 pick = Some(*f);
                             }
                         }

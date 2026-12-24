@@ -115,9 +115,6 @@ impl Fx {
 pub fn all() -> impl Iterator<Item = &'static Fx> {
     [adjust::LIST, transform::LIST, stylize::LIST, borders::LIST, draw::LIST].into_iter().flatten()
 }
-pub fn find(name: &str) -> Option<&'static Fx> {
-    all().find(|f| f.name.eq_ignore_ascii_case(name))
-}
 
 /// 0 left, 1 right, 2 mirror, 3 upside down.
 pub fn turn(img: &Image, how: usize) -> Image {

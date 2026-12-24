@@ -38,58 +38,6 @@ pub enum Tool {
     CutOut,
 }
 impl Tool {
-    pub fn name(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Rect => "Rectangle",
-            Tool::Ellipse => "Ellipse",
-            Tool::Line => "Line",
-            Tool::Arrow => "Arrow",
-            Tool::Pen => "Pen",
-            Tool::Highlighter => "Highlighter",
-            Tool::Marker => "Highlight area",
-            Tool::Text => "Text",
-            Tool::Balloon => "Speech balloon",
-            Tool::Step => "Number",
-            Tool::Image => "Insert image",
-            Tool::Emoji => "Emoji",
-            Tool::Cursor => "Cursor",
-            Tool::Clone => "Clone area",
-            Tool::Eraser => "Smart eraser",
-            Tool::Blur => "Blur",
-            Tool::Mosaic => "Mosaic",
-            Tool::Magnify => "Magnify",
-            Tool::Spotlight => "Spotlight",
-            Tool::Crop => "Crop",
-            Tool::CutOut => "Cut out",
-        }
-    }
-    pub fn icon(self) -> &'static str {
-        match self {
-            Tool::Select => "arrow_selector_tool",
-            Tool::Rect => "crop_square",
-            Tool::Ellipse => "circle",
-            Tool::Line => "horizontal_rule",
-            Tool::Arrow => "north_east",
-            Tool::Pen => "edit",
-            Tool::Highlighter => "ink_highlighter",
-            Tool::Marker => "highlight",
-            Tool::Text => "text_fields",
-            Tool::Balloon => "chat_bubble",
-            Tool::Step => "counter_1",
-            Tool::Image => "image",
-            Tool::Emoji => "mood",
-            Tool::Cursor => "ads_click",
-            Tool::Clone => "content_copy",
-            Tool::Eraser => "ink_eraser",
-            Tool::Blur => "lens_blur",
-            Tool::Mosaic => "blur_on",
-            Tool::Magnify => "zoom_in",
-            Tool::Spotlight => "center_focus_strong",
-            Tool::Crop => "crop",
-            Tool::CutOut => "content_cut",
-        }
-    }
     /// Shapes made of two corner points.
     pub fn boxed(self) -> bool {
         use Tool::*;
@@ -433,9 +381,6 @@ impl Cache {
                 }
             }
         }
-    }
-    pub fn clear(&self) {
-        self.map.borrow_mut().clear();
     }
 }
 

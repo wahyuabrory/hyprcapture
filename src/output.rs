@@ -56,7 +56,7 @@ pub fn deliver(docs: Vec<Doc>, d: Deliver, cfg: Config) {
                     if let (Some(r), Some(p)) = (&d.reply, &done.path) {
                         let _ = r.send(Ok(p.clone()));
                     }
-                    crate::script::after(&done.path, d.mode, &d.meta);
+                    crate::script::after(ui, &done.path, d.mode, &d.meta);
                     if d.thumb && cfg.show_thumbnail {
                         let cfg = cfg.clone();
                         ui.run(move || crate::thumb::show(done, d.at, cfg));

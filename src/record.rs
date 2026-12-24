@@ -111,7 +111,7 @@ pub fn problem(c: &Config, window: bool) -> Option<String> {
     }
     None
 }
-fn ffmpeg(c: &Config) -> Option<PathBuf> {
+pub fn ffmpeg(c: &Config) -> Option<PathBuf> {
     if !c.ffmpeg.is_empty() {
         return Some(expand(&c.ffmpeg)).filter(|p| p.is_file());
     }
@@ -567,7 +567,7 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     if cfg.screenshot_notification {
         output::toast(&tr("Recording saved"), &notify_text(&cfg.notification_body_template, mode, &job.meta, &out), Some(&out));
     }
-    crate::script::after(&Some(out), mode, &job.meta);
+    crate::script::after(ui, &Some(out), mode, &job.meta);
     Ok(())
 }
 fn container_args(f: Format, enc: &str) -> Vec<&'static str> {
