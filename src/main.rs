@@ -231,7 +231,7 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
             },
         }
     }
-    if let (Some(f), true) = (&file, verb != "image") {
+    if let (Some(f), true) = (&file, !matches!(verb, "image" | "explorer")) {
         return Err(Usage(format!("unknown mode {}", f.file_name().unwrap_or_default().to_string_lossy())).into());
     }
     match verb {
