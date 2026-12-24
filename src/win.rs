@@ -54,7 +54,18 @@ pub trait View {
     fn cursor(&self) -> PCWSTR {
         IDC_ARROW
     }
-
+    fn editor(&mut self) -> Option<&mut crate::editor::Editor> {
+        None
+    }
+}
+/// Run `f` on the editor inside a window, if that window still exists.
+pub fn with_editor(h: isize, f: impl FnOnce(&mut crate::editor::Editor)) {
+    if let Some((w, v)) = entry(HWND(h as *mut _)) {
+        if let Some(e) = v.borrow_mut().editor() {
+            f(e);
+        }
+        w.redraw();
+    }
 }
 
 pub fn ctrl() -> bool {
@@ -70,9 +81,9 @@ pub fn alt() -> bool {
 struct Surface {
     swap: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
-    dcomp: IDCompositionDevice,
+    _dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
-    visual: IDCompositionVisual,
+    _visual: IDCompositionVisual,
 }
 pub struct Window {
     pub hwnd: HWND,
@@ -197,7 +208,7 @@ impl Window {
             target.SetRoot(&visual)?;
             dcomp.Commit()?;
             let dc = g.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?.cast()?;
-            Ok(Surface { swap, dc, dcomp, _target: target, visual })
+            Ok(Surface { swap, dc, _dcomp: dcomp, _target: target, _visual: visual })
         }
     }
     fn render(self: &Rc<Self>, view: &mut dyn View) -> Result<bool> {
@@ -225,16 +236,6 @@ impl Window {
             r?;
             s.swap.Present(1, DXGI_PRESENT(0)).ok()?;
             Ok(again)
-        }
-    }
-    /// Move the picture without a repaint, for slide animations.
-    pub fn slide(&self, x: f32, y: f32) {
-        if let Some(s) = self.surface.borrow().as_ref() {
-            unsafe {
-                let _ = s.visual.SetOffsetX2(x);
-                let _ = s.visual.SetOffsetY2(y);
-                let _ = s.dcomp.Commit();
-            }
         }
     }
     pub fn scale(&self) -> f32 {
@@ -290,6 +291,10 @@ impl Window {
     }
     /// Keep this window out of every screen capture.
     pub fn exclude_from_capture(&self) {
+        // A debug build can show itself in screenshots, to check the interface.
+        if cfg!(debug_assertions) && std::env::var_os("HYPRCAPTURE_SHOW").is_some() {
+            return;
+        }
         unsafe {
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
         }

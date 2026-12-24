@@ -102,6 +102,10 @@ pub struct Ui {
     cancel_edit: bool,
     pub hand: bool,
     scroll: HashMap<u64, f32>,
+    /// The open popup of the last frame. Controls below it do not react.
+    shield: Option<RectF>,
+    next_shield: Option<RectF>,
+    in_popup: bool,
 }
 
 impl Ui {
@@ -170,6 +174,7 @@ impl Ui {
         self.panels.clear();
         self.tip = None;
         self.popup_open_frame = false;
+        self.shield = self.next_shield.take();
         let had_press = self.pressed;
         c.with(Matrix3x2::scale(scale, scale), || {
             f(self, c);
@@ -211,12 +216,23 @@ impl Ui {
         self.anims.entry(key).or_insert(0.0);
         self.anim(key, on as u32 as f32, ms)
     }
+    /// Ease a size in pixels towards `to`; it starts at `to` when the key is new.
+    pub fn anim_to(&mut self, key: u64, to: f32) -> f32 {
+        let v = self.anims.entry(key).or_insert(to);
+        *v += (to - *v) * (1.0 - (-self.dt * 28.0).exp());
+        if (*v - to).abs() < 0.5 {
+            *v = to;
+        } else {
+            self.animating = true;
+        }
+        *v
+    }
     pub fn reset_anim(&mut self, key: u64) {
         self.anims.remove(&key);
     }
 
     fn hot(&self, r: RectF) -> bool {
-        r.has(self.mouse) && (self.active == 0 || self.down)
+        r.has(self.mouse) && (self.active == 0 || self.down) && (self.in_popup || !self.shield.is_some_and(|s| s.has(self.mouse)))
     }
     /// Press-and-release behaviour: (hovered, held, clicked).
     pub fn behave(&mut self, key: u64, r: RectF, on: bool) -> (bool, bool, bool) {
@@ -510,6 +526,7 @@ impl Ui {
     pub fn overlay_popup(&mut self, c: &Canvas, p: RectF, a: f32, open: bool, t: &Theme, f: impl FnOnce(&mut Ui, &Canvas)) {
         if open {
             self.panels.push(p);
+            self.next_shield = Some(p);
             if p.has(self.mouse) {
                 self.popup_open_frame = true;
             }
@@ -517,7 +534,9 @@ impl Ui {
         c.layer(a, None, || {
             c.rrect(p, 8.0, t.surface);
             c.frame(p.inset(0.5), 7.5, 1.0, t.border);
+            let was = std::mem::replace(&mut self.in_popup, true);
             f(self, c);
+            self.in_popup = was;
         });
     }
     pub fn keep_popup(&mut self) {
@@ -631,6 +650,16 @@ impl TextEdit {
     }
     fn units(&self) -> Vec<u16> {
         self.text.encode_utf16().collect()
+    }
+    pub fn select_word(&mut self) {
+        let u = self.units();
+        let is = |c: u16| char::from_u32(c as u32).is_none_or(|c| c.is_alphanumeric() || c == '_');
+        while self.anchor > 0 && is(u[self.anchor - 1]) {
+            self.anchor -= 1;
+        }
+        while self.caret < u.len() && is(u[self.caret]) {
+            self.caret += 1;
+        }
     }
     pub fn select_all(&mut self) {
         self.anchor = 0;

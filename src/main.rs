@@ -1,11 +1,457 @@
-#![allow(clippy::too_many_arguments)]
-mod ann; mod doc; mod capture; mod clip; mod config; mod gfx; mod i18n; mod img; mod ui; mod win;
-pub fn log(s: &str) { eprintln!("{s}"); }
-fn main() {
-    unsafe { let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-    gfx::com_init();
-    let m = capture::monitors(); println!("{m:#?}");
-    for w in capture::windows(&m) { println!("{} {} {:?} r{}", w.exe, w.class, w.rect, w.radius); }
-    let t = std::time::Instant::now();
-    for i in capture::grab_monitors(&m, false) { let i = i.unwrap(); println!("{}x{} {:?}", i.w, i.h, t.elapsed()); }
+//! HyprCapture for Windows: one tray program that owns the overlay, the editor and the recorder.
+#![windows_subsystem = "windows"]
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+mod ann;
+mod audio;
+mod capture;
+mod clip;
+mod config;
+mod doc;
+mod editor;
+mod editwin;
+mod fx;
+mod fxpanel;
+mod gfx;
+mod heic;
+mod i18n;
+mod img;
+mod menu;
+mod ocr;
+mod output;
+mod overlay;
+mod pin;
+mod pipe;
+mod record;
+mod script;
+mod scroll;
+mod thumb;
+mod ui;
+mod win;
+
+use anyhow::{Result, bail};
+use config::{Config, Mode};
+use i18n::tr;
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+/// Add a line to the log file. The file restarts at 1 MB.
+pub fn log(s: &str) {
+    let p = config::dir().join("hyprcapture.log");
+    let big = std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20);
+    let _ = std::fs::create_dir_all(config::dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(p) {
+        let _ = writeln!(f, "{} {s}", config::strftime("%F %T"));
+    }
+}
+
+const WM_TRAY: u32 = WM_APP + 10;
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+thread_local! {
+    static KEYS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(vec![]) };
+    static TASKBAR: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Read "Ctrl+Shift+S".
+fn parse_keys(s: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
+    let mut m = MOD_NOREPEAT;
+    let mut key = None;
+    for p in s.split('+').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
+        let vk = match p.as_str() {
+            "ctrl" | "control" => { m |= MOD_CONTROL; continue }
+            "shift" => { m |= MOD_SHIFT; continue }
+            "alt" => { m |= MOD_ALT; continue }
+            "win" | "super" => { m |= MOD_WIN; continue }
+            "printscreen" | "prtsc" | "print" => VK_SNAPSHOT,
+            "space" => VK_SPACE,
+            "tab" => VK_TAB,
+            "enter" | "return" => VK_RETURN,
+            "esc" | "escape" => VK_ESCAPE,
+            "insert" => VK_INSERT,
+            "delete" => VK_DELETE,
+            "home" => VK_HOME,
+            "end" => VK_END,
+            "pageup" => VK_PRIOR,
+            "pagedown" => VK_NEXT,
+            "left" => VK_LEFT,
+            "right" => VK_RIGHT,
+            "up" => VK_UP,
+            "down" => VK_DOWN,
+            "pause" => VK_PAUSE,
+            "scrolllock" => VK_SCROLL,
+            f if f.len() > 1 && f.starts_with('f') && f[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>()? - 1),
+            c if c.chars().count() == 1 => {
+                let v = unsafe { VkKeyScanW(c.encode_utf16().next().unwrap()) };
+                if v == -1 {
+                    bail!("\"{s}\" has a key that this keyboard does not have");
+                }
+                VIRTUAL_KEY((v & 0xff) as u16)
+            }
+            o => bail!("\"{s}\" has an unknown key: {o}"),
+        };
+        key = Some(vk.0 as u32);
+    }
+    match key {
+        Some(k) => Ok((m, k)),
+        None => bail!("\"{s}\" has no key"),
+    }
+}
+/// Register a global hotkey.
+pub fn bind(keys: &str, f: Rc<dyn Fn()>) -> Result<()> {
+    let (m, k) = parse_keys(keys)?;
+    KEYS.with_borrow_mut(|v| {
+        let i = v.len() as i32 + 1;
+        if unsafe { RegisterHotKey(Some(win::host()), i, m, k) }.is_err() {
+            bail!("{keys}: {}", tr("another program uses this key"));
+        }
+        v.push(f);
+        Ok(())
+    })
+}
+/// Read the settings and the script, and register the hotkeys again.
+fn reload() -> Vec<String> {
+    let mut bad = vec![];
+    let n = KEYS.with_borrow_mut(|v| std::mem::take(v).len());
+    for i in 0..n {
+        unsafe {
+            let _ = UnregisterHotKey(Some(win::host()), i as i32 + 1);
+        }
+    }
+    let cfg = Config::load().unwrap_or_else(|e| {
+        bad.push(format!("{e:#}"));
+        Config::default()
+    });
+    i18n::set(&cfg.language);
+    let h = &cfg.hotkeys;
+    for (k, c) in [
+        (&h.editor, "edit"),
+        (&h.open, "open"),
+        (&h.region, "open region"),
+        (&h.window, "quick window"),
+        (&h.fullscreen, "quick fullscreen"),
+        (&h.record, "record-toggle"),
+        (&h.edit_clipboard, "clipboard"),
+    ] {
+        if !k.is_empty() {
+            if let Err(e) = bind(k, Rc::new(move || run_line(c))) {
+                bad.push(format!("{e:#}"));
+            }
+        }
+    }
+    if let Err(e) = script::load() {
+        bad.push(format!("{e:#}"));
+    }
+    bad.iter().for_each(|b| log(b));
+    bad
+}
+fn reload_and_tell() {
+    let bad = reload();
+    if bad.is_empty() {
+        output::toast("HyprCapture", &tr("Settings loaded"), None);
+    } else {
+        output::toast(&tr("Some settings do not work"), &bad.join("\n"), None);
+    }
+}
+/// Run a command from a hotkey or a script.
+pub fn run_line(c: &str) {
+    let args: Vec<String> = std::iter::once(String::new()).chain(c.split_whitespace().map(String::from)).collect();
+    if let Err(e) = command(&args, None) {
+        log(&format!("{c}: {e:#}"));
+        output::toast("HyprCapture", &format!("{e:#}"), None);
+    }
+}
+#[derive(Debug)]
+struct Usage(String);
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Usage {}
+
+/// `args[0]` is the caller's folder. Runs on the UI thread.
+fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
+    let cwd = Path::new(&args[0]);
+    let mut it = args[1..].iter().map(|s| s.as_str());
+    let verb = it.next().unwrap_or("");
+    let mut r = overlay::Request { reply, ..Default::default() };
+    let mut file = None;
+    let need = |v: Option<&str>, n: &str| v.map(String::from).ok_or_else(|| Usage(format!("{n} needs a value")));
+    while let Some(a) = it.next() {
+        match a {
+            "--save" => r.save = Some(true),
+            "--no-save" => r.save = Some(false),
+            "--copy" => r.copy = Some(true),
+            "--no-copy" => r.copy = Some(false),
+            "--editor" => r.edit = true,
+            "--timeout" => drop(need(it.next(), a)?),
+            "-o" => r.path = Some(need(it.next(), a)?).filter(|p| p != "-").map(|p| cwd.join(p)),
+            a if a.starts_with('-') => return Err(Usage(format!("unknown option {a}")).into()),
+            a => match Mode::parse(a) {
+                Some(m) if verb != "image" => r.mode = Some(m),
+                _ => file = Some(cwd.join(a)),
+            },
+        }
+    }
+    if let (Some(f), true) = (&file, verb != "image") {
+        return Err(Usage(format!("unknown mode {}", f.file_name().unwrap_or_default().to_string_lossy())).into());
+    }
+    match verb {
+        "open" | "edit" | "shot" | "record" => {
+            if overlay::is_open() {
+                bail!("a capture is already open");
+            }
+            r.edit |= verb == "edit";
+            r.record = verb == "record";
+            if r.record && record::active() {
+                bail!("a recording is active");
+            }
+            if verb == "shot" && r.path.is_none() {
+                r.path = Some(std::env::temp_dir().join(format!("hyprcapture-shot-{}.png", unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })));
+            }
+            overlay::open(r);
+        }
+        "quick" => overlay::quick(r),
+        "image" => match file {
+            Some(f) => editwin::open_file(f),
+            None => return Err(Usage("image needs a file".into()).into()),
+        },
+        "clipboard" => editwin::open_clipboard(),
+        "record-toggle" if record::active() => record::stop(),
+        "record-toggle" => {
+            r.record = true;
+            overlay::open(r)
+        }
+        "record-stop" => record::stop(),
+        "cancel" => overlay::cancel(),
+        "reload" => reload_and_tell(),
+        "quit" => quit(),
+        v => return Err(Usage(format!("unknown command {v}")).into()),
+    }
+    Ok(())
+}
+fn quit() {
+    // A recording must finish its file first.
+    record::stop_and_wait();
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray(0));
+        PostQuitMessage(0);
+    }
+}
+/// One client of the pipe, on its own thread.
+fn client(ui: win::Remote, args: Vec<String>, mut f: std::fs::File) {
+    let mut say = |code: i32, out: &str| {
+        writeln!(f, "{}", serde_json::json!({ "code": code, "out": out })).and_then(|_| f.sync_all()).is_ok()
+    };
+    let verb = args.get(1).map_or("", |s| s.as_str());
+    if verb == "state" {
+        let follow = args.iter().any(|a| a == "--follow");
+        let mut last = String::new();
+        loop {
+            let s = record::state();
+            // The clock runs on; send a line for a change of phase or each second.
+            if s != last && !say(0, &s) || !follow {
+                return;
+            }
+            last = s;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let shot = verb == "shot";
+    let wait = args.windows(2).find(|w| w[0] == "--timeout").map(|w| w[1].parse::<f64>());
+    let wait = match wait {
+        Some(Ok(s)) if s > 0.0 && s < 1e6 => Duration::from_secs_f64(s),
+        None => Duration::from_secs(1 << 30),
+        _ => return drop(say(64, "--timeout needs a positive number of seconds")),
+    };
+    let (tx, rx) = mpsc::channel();
+    let (done, ran) = mpsc::channel();
+    ui.run(move || {
+        let _ = done.send(command(&args, shot.then_some(tx)).map_err(|e| (if e.is::<Usage>() { 64 } else { 2 }, format!("{e:#}"))));
+    });
+    match ran.recv() {
+        Ok(Err((c, e))) => return drop(say(c, &e)),
+        Ok(Ok(())) if shot => {}
+        _ if quits => return drop(say(0, "")),
+        Ok(Ok(())) => return drop(say(0, "")),
+        Err(_) => return drop(say(2, "the program stopped")),
+    }
+    match rx.recv_timeout(wait) {
+        Ok(Ok(p)) => say(0, &p.to_string_lossy()),
+        Ok(Err(e)) => say(2, &e),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            ui.run(overlay::cancel);
+            say(2, "timeout")
+        }
+        Err(_) => say(1, ""),
+    };
+}
+
+fn tray(flags: u32) -> NOTIFYICONDATAW {
+    let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: win::host(), uID: 1, uFlags: NOTIFY_ICON_DATA_FLAGS(flags), uCallbackMessage: WM_TRAY, ..Default::default() };
+    unsafe {
+        if let Ok(i) = GetModuleHandleW(None) {
+            n.hIcon = LoadImageW(Some(i.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
+        }
+    }
+    n
+}
+/// Show the tray icon with this hint.
+pub fn set_tray(tip: &str) {
+    let mut n = tray((NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP).0);
+    for (d, s) in n.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *d = s;
+    }
+    unsafe {
+        if !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_ADD, &n);
+            n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
+        }
+    }
+}
+fn starts_with_windows() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+fn set_start(on: bool) {
+    unsafe {
+        let r = if on {
+            let v = win::wide(&format!("\"{}\" --background", std::env::current_exe().unwrap_or_default().display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"), REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32)
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"))
+        };
+        if r.is_err() {
+            log(&format!("start with Windows: {r:?}"));
+        }
+    }
+}
+fn tray_menu(at: (i32, i32)) {
+    use menu::{item, line};
+    let cfg = Config::load().unwrap_or_default();
+    let h = cfg.hotkeys.clone();
+    let go = |c: &'static str| move || run_line(c);
+    let auto = starts_with_windows();
+    let shots = config::expand(&cfg.save_dir);
+    let mut v = vec![];
+    if record::active() {
+        v.extend([item("stop", "Stop recording", &h.record, record::stop), line()]);
+    }
+    v.extend([
+        item("select_all", "Capture and edit", &h.editor, go("edit")),
+        item("crop", "Capture", &h.open, go("open")),
+        item("screenshot_monitor", "Fullscreen", &h.fullscreen, go("quick fullscreen")),
+        item("radio_button_checked", "Record", &h.record, go("record")).when(!record::active()),
+        line(),
+        item("image", "Open an image", "", editwin::open_dialog),
+        item("content_paste", "Edit the clipboard", &h.edit_clipboard, go("clipboard")),
+        item("folder_open", "Open the screenshot folder", "", move || {
+            let _ = std::fs::create_dir_all(&shots);
+            output::open_path(&shots);
+        }),
+        line(),
+        item("tune", "Settings file", "", || output::open_path(&config::path())),
+        item("edit", "Script file", "", || output::open_path(&script::ensure())),
+        item("restart_alt", "Reload", "", reload_and_tell),
+        item(if auto { "check" } else { "add" }, "Start with Windows", "", move || set_start(!auto)),
+        line(),
+        item("close", "Quit", "", quit),
+    ]);
+    menu::open(at, v);
+}
+extern "system" fn host(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        win::WM_JOBS => win::run_jobs(),
+        win::WM_REMOTE => win::run_remote(wp),
+        WM_HOTKEY => {
+            // Clone first: a hotkey can reload the list.
+            if let Some(f) = KEYS.with_borrow(|k| k.get(wp.0.wrapping_sub(1)).cloned()) {
+                f();
+            }
+        }
+        WM_TRAY => {
+            let at = ((wp.0 & 0xffff) as i16 as i32, ((wp.0 >> 16) & 0xffff) as i16 as i32);
+            match (lp.0 & 0xffff) as u32 {
+                WM_CONTEXTMENU => tray_menu(at),
+                // Left click and Enter.
+                NIN_SELECT => run_line(if record::active() { "record-stop" } else { "edit" }),
+                _ => {}
+            }
+        }
+        m if m != 0 && m == TASKBAR.get() => set_tray("HyprCapture"),
+        WM_QUERYENDSESSION => {
+            record::stop_and_wait();
+            return LRESULT(1);
+        }
+        _ => return unsafe { DefWindowProcW(h, m, wp, lp) },
+    }
+    LRESULT(0)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let quiet = args.iter().any(|a| a == "--background");
+    std::panic::set_hook(Box::new(|p| log(&format!("panic: {p}"))));
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // The second start asks the first one to work.
+        if let Ok(mut c) = pipe::Client::open() {
+            if !quiet {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let file = args.first().filter(|a| Path::new(a).is_file()).map(|a| std::path::absolute(a).unwrap_or(PathBuf::from(a)));
+                let line = match file {
+                    Some(f) => vec![String::new(), "image".into(), f.to_string_lossy().into()],
+                    None => vec![String::new(), "edit".into()],
+                };
+                c.send(&serde_json::to_string(&line)?)?;
+                c.line();
+            }
+            return Ok(());
+        }
+        OleInitialize(None)?;
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let wc = WNDCLASSW { lpfnWndProc: Some(host), hInstance: inst, lpszClassName: w!("HyprCaptureHost"), ..Default::default() };
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("HyprCaptureHost"), w!("HyprCapture"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
+        win::set_host(h);
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+    }
+    if let Err(e) = output::register_app() {
+        log(&format!("notifications: {e:#}"));
+    }
+    let bad = reload();
+    set_tray("HyprCapture");
+    let ui = win::Remote::new();
+    pipe::serve(move |a, f| client(ui, a, f));
+    // Make the graphics device now, so that the first hotkey is fast.
+    win::defer(|| drop(gfx::gpu()));
+    if !bad.is_empty() {
+        output::toast(&tr("Some settings do not work"), &bad.join("\n"), None);
+    } else if !quiet && args.is_empty() {
+        let k = Config::load().unwrap_or_default().hotkeys.editor;
+        output::toast(&tr("HyprCapture is ready"), &format!("{} {k}", tr("Capture:")), None);
+    }
+    if let Some(f) = args.first().filter(|a| Path::new(a).is_file()) {
+        editwin::open_file(f.into());
+    }
+    let mut m = MSG::default();
+    unsafe {
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    Ok(())
 }
