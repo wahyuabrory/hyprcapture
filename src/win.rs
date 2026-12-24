@@ -1,5 +1,6 @@
 //! Window host: one DirectComposition swap chain per window, events as an enum.
 use crate::gfx::*;
+use crate::touch::{DM_POINTERHITTEST, Touchpad};
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -38,6 +39,8 @@ pub enum Ev {
     Double,
     /// Notches; positive dy scrolls up.
     Wheel(f32, f32),
+    /// Two fingers on a touchpad change the zoom by this factor.
+    Pinch(f32),
     Key(VIRTUAL_KEY),
     KeyUp(VIRTUAL_KEY),
     Char(char),
@@ -102,6 +105,7 @@ pub struct Window {
     tracking: Cell<bool>,
     /// No title bar; the smallest size in DIP.
     bare: Cell<Option<(f32, f32)>>,
+    touchpad: RefCell<Option<Rc<Touchpad>>>,
 }
 type Entry = (Rc<Window>, Rc<RefCell<dyn View>>);
 type Job = Box<dyn FnOnce()>;
@@ -184,7 +188,7 @@ impl Window {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&on as *const BOOL).cast(), 4);
             let mut c = RECT::default();
             GetClientRect(hwnd, &mut c)?;
-            let w = Rc::new(Window { hwnd, size: Cell::new((c.right.max(1), c.bottom.max(1))), hdr: o.hdr, surface: RefCell::new(None), tracking: Cell::new(false), bare: Cell::new(None) });
+            let w = Rc::new(Window { hwnd, size: Cell::new((c.right.max(1), c.bottom.max(1))), hdr: o.hdr, surface: RefCell::new(None), tracking: Cell::new(false), bare: Cell::new(None), touchpad: RefCell::new(None) });
             *w.surface.borrow_mut() = Some(w.create_surface()?);
             WINDOWS.with_borrow_mut(|m| m.insert(hwnd.0 as isize, (w.clone(), view)));
             Ok(w)
@@ -272,6 +276,16 @@ impl Window {
             let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+    /// Let two fingers on a touchpad move in all directions at the same time. Without it, Windows sends wheel steps.
+    pub fn free_scroll(&self) {
+        match Touchpad::new(self.hwnd) {
+            Ok(t) => *self.touchpad.borrow_mut() = Some(Rc::new(t)),
+            Err(e) => crate::log(&format!("the touchpad only scrolls on one axis: {e:#}")),
+        }
+    }
+    fn fingers(&self) -> Option<Rc<Touchpad>> {
+        self.touchpad.borrow().clone()
+    }
     pub fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -332,7 +346,7 @@ const ROUND: f32 = 14.0;
 fn bare(h: HWND) -> Option<(f32, f32)> {
     entry(h).and_then(|e| e.0.bare.get())
 }
-fn send(h: HWND, ev: Ev) {
+pub(crate) fn send(h: HWND, ev: Ev) {
     if let Some((w, v)) = entry(h) {
         // A nested message loop can deliver an event while the view runs; run it later.
         match v.try_borrow_mut() {
@@ -366,6 +380,9 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_PAINT => {
                 let _ = ValidateRect(Some(h), None);
                 if let Some((w, v)) = entry(h) {
+                    if w.fingers().is_some_and(|t| t.frame()) {
+                        w.redraw();
+                    }
                     if let Ok(mut v) = v.try_borrow_mut() {
                         match w.render(&mut *v) {
                             Ok(true) => w.redraw(),
@@ -454,6 +471,12 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 send(h, if m == WM_MOUSEWHEEL { Ev::Wheel(0.0, d) } else { Ev::Wheel(d, 0.0) });
                 LRESULT(0)
             }
+            DM_POINTERHITTEST => {
+                if let Some(t) = entry(h).and_then(|e| e.0.fingers()) {
+                    t.take(wp);
+                }
+                DefWindowProcW(h, m, wp, lp)
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 send(h, Ev::Key(VIRTUAL_KEY(wp.0 as u16)));
                 if m == WM_SYSKEYDOWN { DefWindowProcW(h, m, wp, lp) } else { LRESULT(0) }
@@ -538,6 +561,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // Drop the view after this call; its Drop code can open or close windows.
                 if let Some(e) = WINDOWS.with_borrow_mut(|m| m.remove(&(h.0 as isize))) {
                     e.0.surface.borrow_mut().take();
+                    e.0.touchpad.borrow_mut().take();
                     defer(move || drop(e));
                     // The last window is gone: give the memory back soon, but not between two captures.
                     if host() != h {

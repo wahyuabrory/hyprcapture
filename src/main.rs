@@ -27,6 +27,7 @@ mod script;
 mod scroll;
 mod settings;
 mod thumb;
+mod touch;
 mod ui;
 mod vidwin;
 mod win;

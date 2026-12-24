@@ -260,7 +260,12 @@ impl Editor {
 
     // ---- view ----
     fn view(&self) -> (f32, P) {
-        self.goal.map_or((self.zoom, self.pan), |g| (g.0, g.1))
+        match self.goal {
+            Some((z, p, _)) => (z, p),
+            // Whole pixels at 100%, so the picture is sharp. `pan` keeps the parts, so a slow movement is not lost.
+            None if self.zoom == 1.0 => (1.0, (self.pan.0.round(), self.pan.1.round())),
+            None => (self.zoom, self.pan),
+        }
     }
     /// Move the view to a new zoom and pan. A new call only changes the target, so a row of wheel steps is one motion.
     pub fn glide(&mut self, zoom: f32, pan: P) {
@@ -321,9 +326,7 @@ impl Editor {
         let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32| {
             let (at, size) = (at * z, size * z);
             let keep = size.min(len) * 0.3;
-            let pan = pan.clamp(lo + keep - size - at, lo + len - keep - at);
-            // Whole pixels at 100%, so the picture is sharp.
-            if z == 1.0 { pan.round() } else { pan }
+            pan.clamp(lo + keep - size - at, lo + len - keep - at)
         };
         (axis(pan.0, r.x, r.w, a.x, a.w), axis(pan.1, r.y, r.h, a.y, a.h))
     }
@@ -652,6 +655,7 @@ impl Editor {
                     if self.goal.is_none() && dx.abs().max(dy.abs()) < 1.0 { self.pan = pan } else { self.glide(self.zoom, pan) }
                 }
             }
+            Ev::Pinch(f) => self.zoom_to(self.mouse, (self.zoom * f).clamp(0.1, 16.0)),
             Ev::Char(c) => {
                 if let Some(t) = &mut self.typing {
                     if !ctrl() || alt() {
@@ -1540,13 +1544,9 @@ impl Editor {
                             let w = self.main_slot();
                             let col = self.color_slot(w);
                             let open = matches!(self.pop, Pop::Color(_));
-                            let b = RectF::new(r.cx() - 10.0, r.cy() - 10.0, 20.0, 20.0);
-                            if ui.icon(c, r, &t, "", 0.0, open, true, &format!("{} (Q)", tr("Color"))) {
+                            if ui.color_ring(c, r, &t, col, open, &format!("{} (Q)", tr("Color"))) {
                                 self.open(Pop::Color(w), r);
                             }
-                            checker(c, b, 5.0);
-                            c.rrect(b, 5.0, alpha(col, col[3].max(0.0)));
-                            c.frame(b.inset(0.5), 4.5, 1.0, mix(t.ink, t.surface, 0.35));
                         }
                         It::Width => self.width_field(ui, c, r.inset(4.0)),
                         It::Style => {
@@ -1725,11 +1725,9 @@ impl Editor {
             if colored {
                 let slot = self.main_slot();
                 let cur = self.color_slot(slot);
-                let mut known = false;
                 for ink in INKS {
                     let col = rgb(ink);
                     let on = (0..4).all(|i| (col[i] - cur[i]).abs() < 0.004);
-                    known |= on;
                     if ui.dot(c, RectF::new(x, y, 26.0, 36.0), &t, col, on, &hex(col).to_uppercase()) {
                         self.set_color(slot, col);
                     }
@@ -1738,9 +1736,7 @@ impl Editor {
                 let r = RectF::new(x, y, 34.0, 36.0);
                 let tip = format!("{} (Q)", tr("Color"));
                 let open = matches!(self.pop, Pop::Color(_));
-                // A colour that is not in the list takes the place of the icon.
-                let hit = if known { ui.tool(c, r, &t, "palette", 0.0, open, true, &tip) } else { ui.dot(c, r, &t, cur, true, &tip) };
-                if hit {
+                if ui.color_ring(c, r, &t, cur, open, &tip) {
                     self.open(Pop::Color(slot), r);
                 }
                 x += 34.0;

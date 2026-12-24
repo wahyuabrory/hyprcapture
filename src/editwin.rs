@@ -93,6 +93,7 @@ pub fn open(img: Image, path: Option<PathBuf>) {
             let on = BOOL(dark as i32);
             let _ = DwmSetWindowAttribute(w.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&on as *const BOOL).cast(), 4);
             w.frameless((640.0, 480.0));
+            w.free_scroll();
             DragAcceptFiles(w.hwnd, true);
             register(&w, &v);
             v.borrow().title(&w);

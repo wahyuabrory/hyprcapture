@@ -340,6 +340,28 @@ impl Ui {
         self.tooltip(key, r, tip);
         click
     }
+    /// All colours in a ring with the current colour in the middle. It opens the colour picker.
+    pub fn color_ring(&mut self, c: &Canvas, r: RectF, t: &Theme, col: Color, open: bool, tip: &str) -> bool {
+        let key = id((r.x as i32, r.y as i32, "ring"));
+        let (hot, held, click) = self.behave(key, r, true);
+        let h = self.anim(key, (hot || held) as u32 as f32, 90.0);
+        let s = self.anim(key ^ 1, open as u32 as f32, 120.0);
+        let (m, size) = (r.center(), 8.5 + h);
+        const PARTS: usize = 90;
+        for i in 0..PARTS {
+            let (sin, cos) = (i as f32 / PARTS as f32 * std::f32::consts::TAU).sin_cos();
+            let at = |d: f32| (m.0 + sin * d, m.1 - cos * d);
+            c.line(at(size - 3.5), at(size - 0.6), 1.4, hsv_rgb([i as f32 / PARTS as f32, 0.72, 1.0]));
+        }
+        // Smooth circles cover the ends of the lines.
+        c.ring(m, size - 0.5, 1.0, alpha(t.ink, 0.16));
+        c.circle(m, size - 2.8, t.surface);
+        c.circle(m, size - 4.3, alpha(col, 1.0));
+        c.ring(m, size - 4.8, 1.0, alpha(t.ink, 0.16));
+        c.ring(m, 11.5, 1.5, alpha(t.ink, s));
+        self.tooltip(key, r, tip);
+        click
+    }
     pub fn button(&mut self, c: &Canvas, r: RectF, t: &Theme, text: &str, on: bool, enabled: bool) -> bool {
         let key = id((text, r.x as i32, r.y as i32));
         let (hot, held, click) = self.behave(key, r, enabled);
