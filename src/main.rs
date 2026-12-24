@@ -274,7 +274,10 @@ fn client(ui: win::Remote, args: Vec<String>, mut f: std::fs::File) {
     let wait = match wait {
         Some(Ok(s)) if s > 0.0 && s < 1e6 => Duration::from_secs_f64(s),
         None => Duration::from_secs(1 << 30),
-        _ => return drop(say(64, "--timeout needs a positive number of seconds")),
+        _ => {
+                say(64, "--timeout needs a positive number of seconds");
+                return;
+            }
     };
     let (tx, rx) = mpsc::channel();
     let (done, ran) = mpsc::channel();
@@ -282,11 +285,20 @@ fn client(ui: win::Remote, args: Vec<String>, mut f: std::fs::File) {
         let _ = done.send(command(&args, shot.then_some(tx)).map_err(|e| (if e.is::<Usage>() { 64 } else { 2 }, format!("{e:#}"))));
     });
     match ran.recv() {
-        Ok(Err((c, e))) => return drop(say(c, &e)),
+        Ok(Err((c, e))) => {
+                say(c, &e);
+                return;
+            }
         Ok(Ok(())) if shot => {}
-        _ if quits => return drop(say(0, "")),
-        Ok(Ok(())) => return drop(say(0, "")),
-        Err(_) => return drop(say(2, "the program stopped")),
+
+        Ok(Ok(())) => {
+                say(0, "");
+                return;
+            }
+        Err(_) => {
+                say(2, "the program stopped");
+                return;
+            }
     }
     match rx.recv_timeout(wait) {
         Ok(Ok(p)) => say(0, &p.to_string_lossy()),

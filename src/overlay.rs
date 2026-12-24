@@ -21,7 +21,6 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
-use windows_numerics::Matrix3x2;
 
 type Picked = Box<dyn FnOnce(Option<Image>)>;
 #[derive(Default)]
@@ -34,6 +33,8 @@ pub struct Request {
     pub path: Option<PathBuf>,
     pub reply: Option<Reply>,
     pub pick: Option<Picked>,
+    /// Start in the editor with this area.
+    pub area: Option<Rect>,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Target {
@@ -155,6 +156,10 @@ fn start(req: Request) -> Result<()> {
     }));
     let w = Window::open(Options { title: "HyprCapture overlay", rect: area, style: WS_POPUP, ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hdr: white }, v.clone())?;
     w.exclude_from_capture();
+    if let Some(r) = v.borrow().req.area {
+        let (v, w) = (v.clone(), w.clone());
+        defer(move || v.borrow_mut().take(Target::Region(r), &w));
+    }
     CURRENT.set(Some((w.clone(), v)));
     w.show(true);
     // A program in the foreground can keep the keyboard. A synthetic Alt press lifts that lock.
@@ -776,7 +781,7 @@ impl Overlay {
             "Format" => {
                 c.record_format = Format::ALL[i];
                 if matches!(c.record_format, Format::Gif | Format::Apng | Format::Webp) && c.record_max_seconds == 0 {
-                    c.record_max_seconds = 30;
+                    c.record_max_seconds = 5;
                 }
             }
             "FPS" => c.record_fps = c.fps_options()[i],
@@ -997,7 +1002,7 @@ impl Overlay {
         c.text(&txt, b, &f, rgb(0xf4f4f5), Align::Center);
     }
 }
-const DURATIONS: [u32; 10] = [0, 5, 10, 15, 30, 60, 120, 300, 600, 1800];
+const DURATIONS: [u32; 11] = [0, 3, 5, 10, 15, 30, 60, 120, 300, 600, 1800];
 fn handles(c: &Canvas, r: RectF, s: f32) {
     for (x, y) in [(r.x, r.y), (r.cx(), r.y), (r.r(), r.y), (r.r(), r.cy()), (r.r(), r.b()), (r.cx(), r.b()), (r.x, r.b()), (r.x, r.cy())] {
         c.circle((x, y), 5.0 * s, alpha(rgb(0), 0.45));
@@ -1269,7 +1274,6 @@ impl Overlay {
         let Some((ed, _)) = &mut self.edit else { return };
         match ev {
             Ev::Close => return self.leave(),
-            Ev::Up(Btn::Right) if !used => return self.leave(),
             _ if !used || matches!(ev, Ev::Up(_)) => ed.event(&ev, s),
             _ => {}
         }
@@ -1278,11 +1282,4 @@ impl Overlay {
             self.act(x, w);
         }
     }
-}
-/// Draw a rectangle's dimmed surroundings, for the recording and scrolling frames.
-pub fn frame_around(c: &Canvas, all: RectF, r: RectF, s: f32, dim: f32, line: Color) {
-    if dim > 0.0 {
-        c.fill_outside(all, &[c.rrect_geometry(r, 0.0)], alpha(rgb(0), dim));
-    }
-    c.with(Matrix3x2::identity(), || c.frame(r.inset(-s), 0.0, 2.0 * s, line));
 }

@@ -595,8 +595,9 @@ impl<'a> Canvas<'a> {
                 let col = self.color([c[0], c[1], c[2], 1.0]);
                 let _ = root.SetAttributeValue2(w!("fill"), D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR, &col as *const _ as *const _, size_of::<D2D1_COLOR_F>() as u32);
             }
-            let k = size / 960.0;
-            let m = Matrix3x2::translation(-480.0, 480.0) * Matrix3x2::scale(k, k) * Matrix3x2::rotation(rot) * Matrix3x2::translation(r.cx(), r.cy());
+            // Icons without a view box use the older 24-unit grid.
+            let (k, at) = if icon_source(name).is_some_and(|s| s.contains("viewBox")) { (size / 960.0, (-480.0, 480.0)) } else { (size / 24.0, (-12.0, -12.0)) };
+            let m = Matrix3x2::translation(at.0, at.1) * Matrix3x2::scale(k, k) * Matrix3x2::rotation(rot) * Matrix3x2::translation(r.cx(), r.cy());
             self.layer(c[3], None, || self.with(m, || self.dc.DrawSvgDocument(&doc)));
         }
     }

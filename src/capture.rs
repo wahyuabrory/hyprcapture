@@ -170,6 +170,7 @@ pub fn windows(mons: &[Monitor]) -> Vec<WindowInfo> {
                 if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str())
                     || rect.w < 24
                     || rect.h < 24
+                    || ex.contains(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
                     || (title.is_empty() && (ex.contains(WS_EX_NOACTIVATE) || ex.contains(WS_EX_TOOLWINDOW)))
                 {
                     return None;

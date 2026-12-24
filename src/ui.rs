@@ -232,7 +232,7 @@ impl Ui {
     }
 
     fn hot(&self, r: RectF) -> bool {
-        r.has(self.mouse) && (self.active == 0 || self.down) && (self.in_popup || !self.shield.is_some_and(|s| s.has(self.mouse)))
+        r.has(self.mouse) && (self.active == 0 || self.down || self.released) && (self.in_popup || !self.shield.is_some_and(|s| s.has(self.mouse)))
     }
     /// Press-and-release behaviour: (hovered, held, clicked).
     pub fn behave(&mut self, key: u64, r: RectF, on: bool) -> (bool, bool, bool) {
