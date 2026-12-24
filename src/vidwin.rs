@@ -1,7 +1,7 @@
 //! A small editor for recordings: trim, speed, sound, format. The source file never changes.
 use crate::capture::{cursor_pos, monitors};
 use crate::config::*;
-use crate::editor::TOP;
+use crate::editor::{TOP, window_theme};
 use crate::gfx::*;
 use crate::i18n::tr;
 use crate::img::{Image, Rect};
@@ -54,6 +54,9 @@ pub fn is_video(p: &Path) -> bool {
     let e = p.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
     // An animated webp and a still one have the same name, so webp stays a picture.
     e != "webp" && FORMATS.iter().any(|f| f.0 == e)
+}
+fn still(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("apng"))
 }
 /// Read the facts from the text that FFmpeg prints about its input.
 fn probe(exe: &Path, path: &Path) -> Result<Info> {
@@ -328,7 +331,7 @@ fn with_view(h: isize, f: impl FnOnce(&mut VidWin)) {
     }
 }
 
-/// Open the editor. A file that FFmpeg cannot read goes to its usual program.
+/// Open the editor. A GIF or APNG with one picture goes to the picture editor.
 pub fn open(path: PathBuf) {
     let cfg = Config::load().unwrap_or_default();
     let Some(exe) = record::ffmpeg(&cfg) else {
@@ -338,11 +341,10 @@ pub fn open(path: PathBuf) {
     std::thread::spawn(move || {
         let r = probe(&exe, &path);
         ui.run(move || match r {
+            Ok(info) if info.length < 0.15 && still(&path) => crate::editwin::open_picture(path),
             Ok(info) => show(Clip { exe, path, info }),
-            Err(e) => {
-                crate::log(&format!("video editor: {e:#}"));
-                output::open_path(&path);
-            }
+            Err(_) if still(&path) => crate::editwin::open_picture(path),
+            Err(e) => output::toast(&tr("Cannot open the video"), &format!("{e:#}"), None),
         });
     });
 }
@@ -351,15 +353,18 @@ fn show(clip: Clip) {
     let c = cursor_pos();
     let Some(m) = mons.iter().find(|m| m.rect.has(c.0, c.1)).or(mons.first()) else { return };
     let (s, i) = (m.scale, clip.info.clone());
-    let w = ((i.w as f32 + 48.0 * s).max(900.0 * s) as i32).min((m.work.w as f32 * 0.8) as i32);
-    let h = ((i.h as f32 + (TOP + FOOT + 48.0) * s).max(560.0 * s) as i32).min((m.work.h as f32 * 0.84) as i32);
+    // The video fills the space between the two bars.
+    let (iw, ih, bars) = (i.w as f32, i.h as f32, (TOP + FOOT) * s);
+    let (mw, mh) = (m.work.w as f32 * 0.8, m.work.h as f32 * 0.84);
+    let k = (mw / iw).min((mh - bars) / ih).min(1.0);
+    let (w, h) = ((iw * k).max(860.0 * s).min(mw).round() as i32, ((ih * k).max(360.0 * s) + bars).min(mh).round() as i32);
     let r = Rect::new(m.work.x + (m.work.w - w) / 2, m.work.y + (m.work.h - h) / 2, w, h);
     let title = format!("{} · HyprCapture", clip.path.file_name().unwrap_or_default().to_string_lossy());
     let v = Rc::new(RefCell::new(VidWin::new(clip.clone())));
     match Window::open(Options { title: &title, rect: r, style: WS_OVERLAPPEDWINDOW, ex: WINDOW_EX_STYLE(0), hdr: m.hdr }, v.clone()) {
         Ok(w) => {
             let h = w.hwnd.0 as isize;
-            w.frameless((760.0, 420.0));
+            w.frameless((620.0, 420.0));
             OPEN.with_borrow_mut(|o| {
                 o.retain(|e| e.1.strong_count() > 0);
                 o.push((h, Rc::downgrade(&v), Rc::downgrade(&w)));
@@ -401,7 +406,7 @@ impl VidWin {
             size,
             clip,
             ui: Ui::default(),
-            theme: Theme::system(),
+            theme: window_theme(),
             me: 0,
             mouse: (0.0, 0.0),
             pos: 0.0,
@@ -560,12 +565,10 @@ impl VidWin {
         let bar = RectF::new(0.0, 0.0, a.w, TOP);
         ui.cover(bar);
         c.fill(bar, t.surface);
-        c.fill(RectF::new(0.0, TOP - 1.0, a.w, 1.0), t.border);
-        let name = c.gpu.measure("HyprCapture", &ui_bold(17.0)).0 + 36.0;
-        c.text("HyprCapture", RectF::new(18.0, 0.0, name, TOP), &ui_bold(17.0), t.ink, Align::Left);
+        c.fill(RectF::new(0.0, TOP - 1.0, a.w, 1.0), alpha(t.border, 0.7));
         self.controls.clear();
         let y = (TOP - 36.0) / 2.0;
-        let mut x = name;
+        let mut x = 14.0;
         let free = self.busy.is_none();
         let place = |w: f32, x: &mut f32, list: &mut Vec<RectF>| {
             let r = RectF::new(*x, y, w, 36.0);
@@ -578,22 +581,22 @@ impl VidWin {
             *x += 9.0;
         };
         let mut list = vec![];
-        if ui.icon(c, place(34.0, &mut x, &mut list), &t, "content_copy", 0.0, false, free, &format!("{} (Ctrl+C)", tr("Copy file"))) {
+        if ui.tool(c, place(36.0, &mut x, &mut list), &t, "content_copy", 0.0, false, free, &format!("{} (Ctrl+C)", tr("Copy file"))) {
             self.export(true);
         }
-        if ui.icon(c, place(34.0, &mut x, &mut list), &t, "save", 0.0, false, free, &format!("{} (Ctrl+S)", tr("Save a new file"))) {
+        if ui.tool(c, place(36.0, &mut x, &mut list), &t, "save", 0.0, false, free, &format!("{} (Ctrl+S)", tr("Save a new file"))) {
             self.export(false);
         }
-        if ui.icon(c, place(34.0, &mut x, &mut list), &t, "folder_open", 0.0, false, true, &tr("Show in folder")) {
+        if ui.tool(c, place(36.0, &mut x, &mut list), &t, "folder_open", 0.0, false, true, &tr("Show in folder")) {
             output::show_in_folder(self.made.as_ref().map_or(&self.clip.path, |m| &m.1));
         }
         gap(&mut x);
-        if ui.icon(c, place(34.0, &mut x, &mut list), &t, "image", 0.0, false, true, &format!("{} (E)", tr("Edit this frame"))) {
+        if ui.tool(c, place(36.0, &mut x, &mut list), &t, "image", 0.0, false, true, &format!("{} (E)", tr("Edit this frame"))) {
             self.take_frame();
         }
         if self.clip.info.sound {
             let on = !self.edit.mute && !record::animation(self.edit.format);
-            if ui.icon(c, place(34.0, &mut x, &mut list), &t, "volume_up", 0.0, on, true, &format!("{} (M)", tr("Sound"))) {
+            if ui.tool(c, place(36.0, &mut x, &mut list), &t, "volume_up", 0.0, on, true, &format!("{} (M)", tr("Sound"))) {
                 self.toggle_sound();
             }
         }
@@ -623,7 +626,7 @@ impl VidWin {
             }
             end -= w;
             c.fill(RectF::new(end, TOP / 2.0 - 14.0, 1.0, 28.0), t.border);
-            c.text(&v, RectF::new(end + 14.0, TOP / 2.0 - 18.0, w, 18.0), &ui_bold(13.0), t.ink, Align::Left);
+            c.text(&v, RectF::new(end + 14.0, TOP / 2.0 - 18.0, w, 18.0), &Font { weight: 500, ..ui_font(13.0) }, t.ink, Align::Left);
             c.text(&n, RectF::new(end + 14.0, TOP / 2.0, w, 17.0), &ui_font(12.0), t.muted, Align::Left);
         }
     }
@@ -639,11 +642,11 @@ impl VidWin {
         c.fill(RectF::new(0.0, f.y, f.w, 1.0), t.border);
         let b = RectF::new(14.0, f.cy() - 20.0, 40.0, 40.0);
         ui.cover(b);
-        if ui.icon(c, b, &t, if self.play.is_some() { "pause" } else { "play" }, 0.0, false, true, &format!("{} (Space)", tr("Play"))) {
+        if ui.tool(c, b, &t, if self.play.is_some() { "pause" } else { "play" }, 0.0, false, true, &format!("{} (Space)", tr("Play"))) {
             self.toggle_play();
         }
         let time = RectF::new(b.r() + 6.0, f.cy() - 18.0, 58.0, 18.0);
-        c.text(&clock(self.pos), time, &ui_bold(13.0), t.ink, Align::Left);
+        c.text(&clock(self.pos), time, &Font { weight: 500, ..ui_font(13.0) }, t.ink, Align::Left);
         c.text(&clock(self.clip.info.length), time.offset(0.0, 18.0), &ui_font(12.0), t.muted, Align::Left);
         let r = RectF::new(time.r() + 18.0, f.cy() - 26.0, a.w - time.r() - 18.0 - 26.0, 52.0);
         self.track = RectF::new(r.x * s, r.y * s, r.w * s, r.h * s);
@@ -680,7 +683,7 @@ impl VidWin {
     fn draw(&mut self, c: &Canvas, size: (i32, i32), s: f32) -> bool {
         let t = self.theme;
         let all = RectF::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        c.fill(all, if t.dark { rgb(0x0f0f10) } else { rgb(0xf4f4f5) });
+        c.fill(all, if t.dark { rgb(0x161618) } else { rgb(0xf7f7f8) });
         let mut again = self.play.is_some() || self.busy.is_some();
         if let Some(p) = &mut self.play {
             let (f, ended) = p.step();
@@ -693,7 +696,7 @@ impl VidWin {
                 self.pos = self.edit.to;
             }
         }
-        let room = RectF::new(24.0 * s, (TOP + 24.0) * s, all.w - 48.0 * s, all.h - (TOP + FOOT + 48.0) * s);
+        let room = RectF::new(0.0, TOP * s, all.w, all.h - (TOP + FOOT) * s);
         let (iw, ih) = (self.clip.info.w as f32, self.clip.info.h as f32);
         let k = (room.w / iw).min(room.h / ih).min(1.0);
         let r = RectF::new((room.cx() - iw * k / 2.0).round(), (room.cy() - ih * k / 2.0).round(), (iw * k).round(), (ih * k).round());

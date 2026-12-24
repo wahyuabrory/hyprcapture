@@ -90,7 +90,12 @@ type Choice = (Tool, &'static str, &'static str, &'static str, u8);
 /// The zoom levels of the wheel and the keys.
 const ZOOMS: [f32; 14] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 /// Height of the bar at the top of an editor window.
-pub const TOP: f32 = 56.0;
+pub const TOP: f32 = 64.0;
+/// The order of the groups in that bar. The other tools are in its menu.
+const BAR: [usize; 8] = [0, 2, 4, 5, 1, 6, 3, 8];
+/// Space for the strip under a picture that fills the window.
+const STRIP: f32 = 68.0;
+const INKS: [u32; 7] = [0xff5252, 0xff9f1c, 0xffd43b, 0x30d158, 0x2f6bff, 0xffffff, 0x1c1c1e];
 /// One strip button per group. The button shows the last used choice.
 const GROUPS: &[&[Choice]] = &[
     &[(Tool::Select, "arrow_selector_tool", "Select", "V", 0)],
@@ -296,8 +301,10 @@ impl Editor {
     }
     /// The window without its margins and the toolbar.
     fn room(&self) -> RectF {
-        let bar = if self.in_place { 84.0 } else { 0.0 };
-        RectF::new(self.area.x + 24.0, self.area.y + 24.0, self.area.w - 48.0, self.area.h - 48.0 - bar)
+        if !self.in_place {
+            return self.area;
+        }
+        RectF::new(self.area.x + 24.0, self.area.y + 24.0, self.area.w - 48.0, self.area.h - 48.0 - 84.0)
     }
     /// Keep the picture in the window: centred on an axis where it fits, without empty space where it does not.
     fn settle(&self, z: f32, pan: P) -> P {
@@ -305,17 +312,18 @@ impl Editor {
             return self.home;
         }
         let (r, a) = (self.frame_rect(), self.room());
-        let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32| {
+        // The bar is TOP high in DIP, so the area starts at that many pixels.
+        let strip = if self.in_place { 0.0 } else { self.area.y / TOP * STRIP };
+        let axis = |pan: f32, at: f32, size: f32, lo: f32, len: f32, strip: f32| {
             let (at, size) = (at * z, size * z);
-            if size > len {
-                pan.clamp(lo + len - size - at, lo - at)
-            } else if self.in_place {
-                pan.clamp(lo - at, lo + len - size - at)
-            } else {
-                lo + (len - size) / 2.0 - at
+            if self.in_place && size <= len {
+                return pan.clamp(lo - at, lo + len - size - at);
             }
+            let first = lo + ((len - size) / 2.0).max(0.0) - at;
+            // The user can scroll the lower edge out from under the strip.
+            pan.clamp((lo + len - strip - size - at).min(first), first)
         };
-        (axis(pan.0, r.x, r.w, a.x, a.w), axis(pan.1, r.y, r.h, a.y, a.h))
+        (axis(pan.0, r.x, r.w, a.x, a.w, 0.0), axis(pan.1, r.y, r.h, a.y, a.h, strip))
     }
     pub fn fit(&mut self, animate: bool) {
         let r = self.frame_rect();
@@ -1321,222 +1329,7 @@ impl Editor {
             self.before = if matches!(self.drag, Drag::None) { None } else { self.before.take() };
         }
 
-        // One entry per control; `None` is a divider.
-        #[derive(Clone, Copy, PartialEq)]
-        enum It {
-            Group(usize),
-            Color,
-            Width,
-            Style,
-            Undo,
-            Redo,
-            Copy,
-            Pin,
-            Ocr,
-            Fx,
-            Frame,
-            More,
-            Cancel,
-            Save,
-            Ok,
-            Gap,
-        }
-        let subject = self.subject();
-        let has_style = subject != Tool::Select && !matches!(subject, Tool::Crop | Tool::CutOut | Tool::Clone) || self.sel.is_some();
-        let docked = !self.in_place;
-        let mut items: Vec<It> = if docked { vec![It::Copy, It::Save, It::Pin, It::Gap] } else { vec![] };
-        items.extend((0..GROUPS.len()).map(It::Group));
-        items.push(It::Gap);
-        items.push(It::Color);
-        items.push(It::Width);
-        items.push(It::Style);
-        items.extend([It::Gap, It::Undo, It::Redo, It::Gap]);
-        if self.ocr != crate::config::OcrMode::Off {
-            items.push(It::Ocr);
-        }
-        items.extend([It::Fx, It::Frame, It::More]);
-        if !docked {
-            items.extend([It::Gap, It::Cancel]);
-            if self.show_save {
-                items.push(It::Save);
-            }
-            items.push(It::Ok);
-        }
-        let width = |i: &It| match i {
-            It::Gap => 9.0,
-            It::Width => 44.0,
-            _ => 34.0,
-        };
-        let natural: f32 = items.iter().map(width).sum::<f32>() + 10.0;
-        let info = if docked { self.info(c) } else { vec![] };
-        let info_w: f32 = info.iter().map(|i| i.2).sum();
-        let name = c.gpu.measure("HyprCapture", &ui_bold(17.0)).0 + 36.0;
-        // A narrow window loses the name first, then the readouts.
-        let show_name = docked && natural + name + info_w <= area.w;
-        let show_info = docked && natural + info_w + 12.0 <= area.w;
-        let pw = if docked { area.w } else { natural.min(bounds.w) };
-        let mut rows = vec![vec![]];
-        let mut x = if show_name { name } else { 5.0 };
-        for i in items {
-            if x + width(&i) > pw - 4.0 {
-                rows.push(vec![]);
-                x = 5.0;
-            }
-            rows.last_mut().unwrap().push((i, x));
-            x += width(&i);
-        }
-        let ph = if docked { TOP } else { rows.len() as f32 * 36.0 + 6.0 };
-        let (aw, ah) = self.accessory;
-        let gap = if ah > 0.0 { 6.0 } else { 0.0 };
-        let (cw, ch) = (pw.max(aw), ph + gap + ah);
-        let d = self.display();
-        let d = RectF::new(d.x / s, d.y / s, d.w / s, d.h / s);
-        let (x, y) = if self.in_place {
-            // Follow the picture's lower right corner, or go above it when there is no room.
-            let x = (d.r() - cw).clamp(bounds.x, (bounds.r() - cw).max(bounds.x));
-            let below = d.b() + 9.0;
-            let y = if below + ch <= bounds.b() {
-                below
-            } else if d.y - ch - 8.0 >= bounds.y {
-                d.y - ch - 8.0
-            } else {
-                bounds.b() - ch
-            };
-            (x, y.max(bounds.y))
-        } else {
-            (area.x, area.y - TOP)
-        };
-        // Ease the bar to its place, so it follows a resize without jumps.
-        let goal = RectF::new(x + cw - pw, y, pw, ph);
-        let now = match self.bar {
-            Some(b) if (b.x - goal.x).abs() + (b.y - goal.y).abs() > 0.6 && self.drag == Drag::None => {
-                ui.animating = true;
-                RectF::new(b.x + (goal.x - b.x) * 0.35, b.y + (goal.y - b.y) * 0.35, goal.w, goal.h)
-            }
-            _ => goal,
-        };
-        self.bar = Some(now);
-        self.accessory_at = RectF::new(now.r() - aw, now.b() + gap, aw, ah);
-        let intro = ui.enter(id("editor bar"), true, 140.0);
-        let bar = if docked { now } else { now.offset(0.0, (1.0 - intro) * 8.0) };
-        let pad = if docked { (TOP - 36.0) / 2.0 } else { 3.0 };
-        self.controls.clear();
-        c.layer(intro, None, || {
-            if docked {
-                ui.cover(bar);
-                c.fill(bar, t.surface);
-                c.fill(RectF::new(bar.x, bar.b() - 1.0, bar.w, 1.0), t.border);
-                if show_name {
-                    c.text("HyprCapture", RectF::new(bar.x + 18.0, bar.y, name, bar.h), &ui_bold(17.0), t.ink, Align::Left);
-                }
-                if show_info {
-                    self.draw_info(c, bar, &info);
-                }
-            } else {
-                ui.panel(c, bar, &t);
-            }
-            for (ri, row) in rows.iter().enumerate() {
-                for (it, ix) in row {
-                    let r = RectF::new(bar.x + ix, bar.y + pad + ri as f32 * 36.0, width(it), 36.0);
-                    if docked && *it != It::Gap {
-                        self.controls.push(r);
-                    }
-                    match *it {
-                        It::Gap => c.fill(RectF::new(r.cx(), r.y + 9.0, 1.0, 18.0), t.border),
-                        It::Group(g) => self.group_button(ui, c, r, g),
-                        It::Color => {
-                            let w = self.main_slot();
-                            let col = self.color_slot(w);
-                            let open = matches!(self.pop, Pop::Color(_));
-                            let b = RectF::new(r.cx() - 10.0, r.cy() - 10.0, 20.0, 20.0);
-                            if ui.icon(c, r, &t, "", 0.0, open, true, &format!("{} (Q)", tr("Color"))) {
-                                self.open(Pop::Color(w), r);
-                            }
-                            checker(c, b, 5.0);
-                            c.rrect(b, 5.0, alpha(col, col[3].max(0.0)));
-                            c.frame(b.inset(0.5), 4.5, 1.0, mix(t.ink, t.surface, 0.35));
-                        }
-                        It::Width => {
-                            let mut v = self.style().width;
-                            let old = v;
-                            let b = r.inset(4.0);
-                            if has_style && subject.stroke() && b.has(ui.mouse) && ui.wheel != 0.0 {
-                                v = (v + ui.wheel.signum()).clamp(0.0, 100.0);
-                            }
-                            let mut txt = format!("{v:.0}");
-                            if ui.field(c, b, &t, id("width"), &mut txt, "") {
-                                v = txt.trim().parse::<f32>().unwrap_or(v).clamp(0.0, 100.0);
-                            }
-                            if v != old {
-                                self.restyle(false, |s| s.width = v);
-                            }
-                        }
-                        It::Style => {
-                            if ui.icon(c, r, &t, "tune", 0.0, self.pop == Pop::Style, has_style, &tr("Style")) {
-                                self.open(Pop::Style, r);
-                            }
-                        }
-                        It::Undo => {
-                            if ui.icon(c, r, &t, "undo", 0.0, false, !self.undo.is_empty(), &format!("{} (Ctrl+Z)", tr("Undo"))) {
-                                self.step_history(true);
-                            }
-                        }
-                        It::Redo => {
-                            if ui.icon(c, r, &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (Ctrl+Y)", tr("Redo"))) {
-                                self.step_history(false);
-                            }
-                        }
-                        It::Copy => {
-                            if ui.icon(c, r, &t, "content_copy", 0.0, false, true, &format!("{} (Ctrl+C)", tr("Copy image"))) {
-                                self.acts.push(Act::Copy);
-                            }
-                        }
-                        It::Pin => {
-                            if ui.icon(c, r, &t, "push_pin", 0.0, false, true, &format!("{} (Ctrl+P)", tr("Pin"))) {
-                                self.acts.push(Act::Pin);
-                            }
-                        }
-                        It::Ocr => {
-                            if ui.icon(c, r, &t, "document_scanner", 0.0, self.live.is_some(), true, &format!("{} (Shift+T)", tr("Live text (O)").replace(" (O)", ""))) {
-                                self.toggle_ocr();
-                            }
-                        }
-                        It::Fx => {
-                            if ui.icon(c, r, &t, "auto_fix_high", 0.0, self.fx.is_some(), true, &format!("{} (Shift+F)", tr("Effects"))) {
-                                self.toggle_fx();
-                            }
-                        }
-                        It::Frame => {
-                            if ui.icon(c, r, &t, "wallpaper", 0.0, self.pop == Pop::Backdrop || self.doc.backdrop.on, true, &tr("Backdrop")) {
-                                self.open(Pop::Backdrop, r);
-                            }
-                        }
-                        It::More => {
-                            if ui.icon(c, r, &t, "more_horiz", 0.0, self.pop == Pop::More, true, &tr("More")) {
-                                self.resize_text = [self.doc.base.w.to_string(), self.doc.base.h.to_string()];
-                                self.open(Pop::More, r);
-                            }
-                        }
-                        It::Cancel => {
-                            if ui.icon(c, r, &t, "close", 0.0, false, true, &format!("{} (Esc)", tr("Cancel"))) {
-                                self.acts.push(Act::Cancel);
-                            }
-                        }
-                        It::Save => {
-                            if ui.icon(c, r, &t, "save", 0.0, false, true, &format!("{} (Ctrl+S)", tr("Save"))) {
-                                self.acts.push(Act::Save);
-                            }
-                        }
-                        It::Ok => {
-                            if ui.icon(c, r, &t, "check", 0.0, false, true, &format!("{} (Enter)", tr("Capture"))) {
-                                self.acts.push(Act::Confirm);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        let cluster = RectF::new(x, now.y, cw, ch);
+        let cluster = if self.in_place { self.float_bar(ui, c, bounds) } else { self.dock_bar(ui, c, area) };
         self.paint_popup(ui, c, w, bounds, cluster);
         if let Some(mut p) = self.fx.take() {
             let h = w.hwnd.0 as isize;
@@ -1575,18 +1368,344 @@ impl Editor {
             }
         }
     }
+    /// The floating toolbar of the in-place editor. Returns the space it takes with the capture controls.
+    fn float_bar(&mut self, ui: &mut Ui, c: &Canvas, bounds: RectF) -> RectF {
+        let s = ui.scale;
+        let t = self.theme;
+        // One entry per control; `None` is a divider.
+        #[derive(Clone, Copy, PartialEq)]
+        enum It {
+            Group(usize),
+            Color,
+            Width,
+            Style,
+            Undo,
+            Redo,
+            Ocr,
+            Fx,
+            Frame,
+            More,
+            Cancel,
+            Save,
+            Ok,
+            Gap,
+        }
+        let subject = self.subject();
+        let has_style = subject != Tool::Select && !matches!(subject, Tool::Crop | Tool::CutOut | Tool::Clone) || self.sel.is_some();
+        let mut items: Vec<It> = (0..GROUPS.len()).map(It::Group).collect();
+        items.push(It::Gap);
+        items.push(It::Color);
+        items.push(It::Width);
+        items.push(It::Style);
+        items.extend([It::Gap, It::Undo, It::Redo, It::Gap]);
+        if self.ocr != crate::config::OcrMode::Off {
+            items.push(It::Ocr);
+        }
+        items.extend([It::Fx, It::Frame, It::More, It::Gap, It::Cancel]);
+        if self.show_save {
+            items.push(It::Save);
+        }
+        items.push(It::Ok);
+        let width = |i: &It| match i {
+            It::Gap => 9.0,
+            It::Width => 44.0,
+            _ => 34.0,
+        };
+        let natural: f32 = items.iter().map(width).sum::<f32>() + 10.0;
+        let pw = natural.min(bounds.w);
+        let mut rows = vec![vec![]];
+        let mut x = 5.0;
+        for i in items {
+            if x + width(&i) > pw - 4.0 {
+                rows.push(vec![]);
+                x = 5.0;
+            }
+            rows.last_mut().unwrap().push((i, x));
+            x += width(&i);
+        }
+        let ph = rows.len() as f32 * 36.0 + 6.0;
+        let (aw, ah) = self.accessory;
+        let gap = if ah > 0.0 { 6.0 } else { 0.0 };
+        let (cw, ch) = (pw.max(aw), ph + gap + ah);
+        let d = self.display();
+        let d = RectF::new(d.x / s, d.y / s, d.w / s, d.h / s);
+        // Follow the picture's lower right corner, or go above it when there is no room.
+        let x = (d.r() - cw).clamp(bounds.x, (bounds.r() - cw).max(bounds.x));
+        let below = d.b() + 9.0;
+        let y = if below + ch <= bounds.b() {
+            below
+        } else if d.y - ch - 8.0 >= bounds.y {
+            d.y - ch - 8.0
+        } else {
+            bounds.b() - ch
+        };
+        let y = y.max(bounds.y);
+        // Ease the bar to its place, so it follows a resize without jumps.
+        let goal = RectF::new(x + cw - pw, y, pw, ph);
+        let now = match self.bar {
+            Some(b) if (b.x - goal.x).abs() + (b.y - goal.y).abs() > 0.6 && self.drag == Drag::None => {
+                ui.animating = true;
+                RectF::new(b.x + (goal.x - b.x) * 0.35, b.y + (goal.y - b.y) * 0.35, goal.w, goal.h)
+            }
+            _ => goal,
+        };
+        self.bar = Some(now);
+        self.accessory_at = RectF::new(now.r() - aw, now.b() + gap, aw, ah);
+        let intro = ui.enter(id("editor bar"), true, 140.0);
+        let bar = now.offset(0.0, (1.0 - intro) * 8.0);
+        c.layer(intro, None, || {
+            ui.panel(c, bar, &t);
+            for (ri, row) in rows.iter().enumerate() {
+                for (it, ix) in row {
+                    let r = RectF::new(bar.x + ix, bar.y + 3.0 + ri as f32 * 36.0, width(it), 36.0);
+                    match *it {
+                        It::Gap => c.fill(RectF::new(r.cx(), r.y + 9.0, 1.0, 18.0), t.border),
+                        It::Group(g) => self.group_button(ui, c, r, g),
+                        It::Color => {
+                            let w = self.main_slot();
+                            let col = self.color_slot(w);
+                            let open = matches!(self.pop, Pop::Color(_));
+                            let b = RectF::new(r.cx() - 10.0, r.cy() - 10.0, 20.0, 20.0);
+                            if ui.icon(c, r, &t, "", 0.0, open, true, &format!("{} (Q)", tr("Color"))) {
+                                self.open(Pop::Color(w), r);
+                            }
+                            checker(c, b, 5.0);
+                            c.rrect(b, 5.0, alpha(col, col[3].max(0.0)));
+                            c.frame(b.inset(0.5), 4.5, 1.0, mix(t.ink, t.surface, 0.35));
+                        }
+                        It::Width => self.width_field(ui, c, r.inset(4.0)),
+                        It::Style => {
+                            if ui.icon(c, r, &t, "tune", 0.0, self.pop == Pop::Style, has_style, &tr("Style")) {
+                                self.open(Pop::Style, r);
+                            }
+                        }
+                        It::Undo => {
+                            if ui.icon(c, r, &t, "undo", 0.0, false, !self.undo.is_empty(), &format!("{} (Ctrl+Z)", tr("Undo"))) {
+                                self.step_history(true);
+                            }
+                        }
+                        It::Redo => {
+                            if ui.icon(c, r, &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (Ctrl+Y)", tr("Redo"))) {
+                                self.step_history(false);
+                            }
+                        }
+                        It::Ocr => {
+                            if ui.icon(c, r, &t, "document_scanner", 0.0, self.live.is_some(), true, &format!("{} (Shift+T)", tr("Live text (O)").replace(" (O)", ""))) {
+                                self.toggle_ocr();
+                            }
+                        }
+                        It::Fx => {
+                            if ui.icon(c, r, &t, "auto_fix_high", 0.0, self.fx.is_some(), true, &format!("{} (Shift+F)", tr("Effects"))) {
+                                self.toggle_fx();
+                            }
+                        }
+                        It::Frame => {
+                            if ui.icon(c, r, &t, "wallpaper", 0.0, self.pop == Pop::Backdrop || self.doc.backdrop.on, true, &tr("Backdrop")) {
+                                self.open(Pop::Backdrop, r);
+                            }
+                        }
+                        It::More => {
+                            if ui.icon(c, r, &t, "more_horiz", 0.0, self.pop == Pop::More, true, &if self.pop == Pop::More { String::new() } else { tr("More") }) {
+                                self.resize_text = [self.doc.base.w.to_string(), self.doc.base.h.to_string()];
+                                self.open(Pop::More, r);
+                            }
+                        }
+                        It::Cancel => {
+                            if ui.icon(c, r, &t, "close", 0.0, false, true, &format!("{} (Esc)", tr("Cancel"))) {
+                                self.acts.push(Act::Cancel);
+                            }
+                        }
+                        It::Save => {
+                            if ui.icon(c, r, &t, "save", 0.0, false, true, &format!("{} (Ctrl+S)", tr("Save"))) {
+                                self.acts.push(Act::Save);
+                            }
+                        }
+                        It::Ok => {
+                            if ui.icon(c, r, &t, "check", 0.0, false, true, &format!("{} (Enter)", tr("Capture"))) {
+                                self.acts.push(Act::Confirm);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        RectF::new(x, now.y, cw, ch)
+    }
+    fn width_field(&mut self, ui: &mut Ui, c: &Canvas, r: RectF) {
+        let mut v = self.style().width;
+        let old = v;
+        if self.subject().stroke() && r.has(ui.mouse) && ui.wheel != 0.0 {
+            v = (v + ui.wheel.signum()).clamp(0.0, 100.0);
+        }
+        let mut txt = format!("{v:.0}");
+        if ui.field(c, r, &self.theme, id("width"), &mut txt, "") {
+            v = txt.trim().parse::<f32>().unwrap_or(v).clamp(0.0, 100.0);
+        }
+        if v != old {
+            self.restyle(false, |s| s.width = v);
+        }
+    }
+    /// The bar at the top of an editor window, and the strip with the options of the tool. Returns the one that has the open popup.
+    fn dock_bar(&mut self, ui: &mut Ui, c: &Canvas, area: RectF) -> RectF {
+        let t = self.theme;
+        let bar = RectF::new(0.0, 0.0, area.w, TOP);
+        self.bar = Some(bar);
+        self.controls.clear();
+        ui.cover(bar);
+        c.fill(bar, t.surface);
+        c.fill(RectF::new(0.0, TOP - 1.0, bar.w, 1.0), alpha(t.border, 0.7));
+
+        let info = self.info(c);
+        let info_w = info.iter().map(|i| i.2).sum::<f32>() + 8.0;
+        let (actions, tools) = (3.0 * 36.0 + 2.0 * 7.0, (BAR.len() + 1) as f32 * 38.0);
+        // A narrow window loses the readouts.
+        let show_info = 14.0 + actions + 20.0 + tools + info_w <= bar.w;
+        let mut x = 14.0;
+        let y = (TOP - 36.0) / 2.0;
+        for (i, (icon, tip, act)) in [("content_copy", format!("{} (Ctrl+C)", tr("Copy image")), Act::Copy), ("save", format!("{} (Ctrl+S)", tr("Save")), Act::Save), ("push_pin", format!("{} (Ctrl+P)", tr("Pin")), Act::Pin)].into_iter().enumerate() {
+            if i > 0 {
+                c.fill(RectF::new(x + 3.0, bar.cy() - 9.0, 1.0, 18.0), t.border);
+                x += 7.0;
+            }
+            let r = RectF::new(x, y, 36.0, 36.0);
+            self.controls.push(r);
+            if ui.tool(c, r, &t, icon, 0.0, false, true, &tip) {
+                self.acts.push(act);
+            }
+            x += 36.0;
+        }
+        // The tools sit in the middle of the window, or as near as the readouts allow.
+        let end = if show_info { bar.w - info_w } else { bar.w - 12.0 };
+        x = (bar.cx() - tools / 2.0).min(end - tools).max(x + 8.0).round();
+        let busy = self.live.is_some() || self.fx.is_some();
+        for g in BAR {
+            let list = GROUPS[g];
+            let cur = list[*self.prefs.groups.get(&g).unwrap_or(&0) % list.len()];
+            let r = RectF::new(x, y, 38.0, 36.0);
+            self.controls.push(r);
+            let hint = if cur.3.is_empty() { tr(cur.2) } else { format!("{} ({})", tr(cur.2), cur.3) };
+            let on = !busy && list.iter().any(|c| c.0 == self.tool);
+            if ui.tool(c, r, &t, cur.1, if cur.0 == Tool::Line { -45.0 } else { 0.0 }, on, true, &hint) {
+                self.pick(cur.0, cur.4);
+            }
+            x += 38.0;
+        }
+        let r = RectF::new(x, y, 38.0, 36.0);
+        self.controls.push(r);
+        if ui.tool(c, r, &t, "more_horiz", 0.0, self.pop == Pop::More, true, &if self.pop == Pop::More { String::new() } else { tr("More") }) {
+            self.resize_text = [self.doc.base.w.to_string(), self.doc.base.h.to_string()];
+            self.open(Pop::More, r);
+        }
+        if show_info {
+            self.draw_info(c, RectF::new(0.0, 0.0, bar.w - 8.0, TOP), &info);
+        }
+        let strip = self.strip(ui, c, area);
+        if self.pop_anchor.y < TOP { bar } else { strip }
+    }
+    /// The options of the current tool, over the lower edge of the picture. It fades while the user draws.
+    fn strip(&mut self, ui: &mut Ui, c: &Canvas, area: RectF) -> RectF {
+        let t = self.theme;
+        let subject = self.subject();
+        let shown = (self.tool != Tool::Select || self.sel.is_some()) && self.live.is_none() && self.fx.is_none();
+        let k = ui.anim(id("strip"), (shown && self.drag == Drag::None) as u32 as f32, 130.0);
+        let g = GROUPS.iter().position(|g| g.iter().any(|c| c.0 == self.tool)).unwrap_or(0);
+        let kinds = if self.sel.is_none() && GROUPS[g].len() > 1 { GROUPS[g] } else { &[] };
+        let colored = subject.stroke() || subject == Tool::Marker || subject.fills() || subject.texty() || subject == Tool::Step;
+        let styled = !matches!(subject, Tool::Select | Tool::Crop | Tool::CutOut | Tool::Clone);
+        let gap = 13.0;
+        let parts = [
+            kinds.len() as f32 * 36.0,
+            if colored { INKS.len() as f32 * 26.0 + 34.0 } else { 0.0 },
+            if subject.stroke() { 46.0 } else { 0.0 } + if styled { 36.0 } else { 0.0 },
+            72.0,
+        ];
+        let w = parts.iter().filter(|w| **w > 0.0).map(|w| w + gap).sum::<f32>() - gap + 12.0;
+        let p = RectF::new((area.cx() - w / 2.0).round(), area.b() - 60.0 + (1.0 - k) * 6.0, w, 44.0);
+        if k <= 0.0 {
+            return p;
+        }
+        c.layer(k, None, || {
+            if shown {
+                ui.cover(p);
+            }
+            c.rrect(p, 10.0, t.surface);
+            c.frame(p.inset(0.5), 9.5, 1.0, t.border);
+            let y = p.y + 4.0;
+            let mut x = p.x + 6.0;
+            let part = |x: &mut f32| {
+                c.fill(RectF::new(*x + 6.0, p.cy() - 9.0, 1.0, 18.0), t.border);
+                *x += gap;
+            };
+            for k in kinds {
+                let hint = if k.3.is_empty() { tr(k.2) } else { format!("{} ({})", tr(k.2), k.3) };
+                let on = self.tool == k.0 && self.preset == k.4;
+                if ui.tool(c, RectF::new(x, y, 36.0, 36.0), &t, k.1, if k.0 == Tool::Line { -45.0 } else { 0.0 }, on, true, &hint) {
+                    self.pick(k.0, k.4);
+                }
+                x += 36.0;
+            }
+            if !kinds.is_empty() {
+                part(&mut x);
+            }
+            if colored {
+                let slot = self.main_slot();
+                let cur = self.color_slot(slot);
+                let mut known = false;
+                for ink in INKS {
+                    let col = rgb(ink);
+                    let on = (0..4).all(|i| (col[i] - cur[i]).abs() < 0.004);
+                    known |= on;
+                    if ui.dot(c, RectF::new(x, y, 26.0, 36.0), &t, col, on, &hex(col).to_uppercase()) {
+                        self.set_color(slot, col);
+                    }
+                    x += 26.0;
+                }
+                let r = RectF::new(x, y, 34.0, 36.0);
+                let tip = format!("{} (Q)", tr("Color"));
+                let open = matches!(self.pop, Pop::Color(_));
+                // A colour that is not in the list takes the place of the icon.
+                let hit = if known { ui.tool(c, r, &t, "palette", 0.0, open, true, &tip) } else { ui.dot(c, r, &t, cur, true, &tip) };
+                if hit {
+                    self.open(Pop::Color(slot), r);
+                }
+                x += 34.0;
+                part(&mut x);
+            }
+            if subject.stroke() {
+                self.width_field(ui, c, RectF::new(x + 2.0, p.cy() - 14.0, 40.0, 28.0));
+                x += 46.0;
+            }
+            if styled {
+                let r = RectF::new(x, y, 36.0, 36.0);
+                if ui.tool(c, r, &t, "tune", 0.0, self.pop == Pop::Style, true, &tr("Style")) {
+                    self.open(Pop::Style, r);
+                }
+                x += 36.0;
+            }
+            if styled || subject.stroke() {
+                part(&mut x);
+            }
+            if ui.tool(c, RectF::new(x, y, 36.0, 36.0), &t, "undo", 0.0, false, !self.undo.is_empty(), &format!("{} (Ctrl+Z)", tr("Undo"))) {
+                self.step_history(true);
+            }
+            if ui.tool(c, RectF::new(x + 36.0, y, 36.0, 36.0), &t, "redo", 0.0, false, !self.redo.is_empty(), &format!("{} (Ctrl+Y)", tr("Redo"))) {
+                self.step_history(false);
+            }
+        });
+        p
+    }
     /// The readouts at the right of the bar: value, name, width.
     fn info(&self, c: &Canvas) -> Vec<(String, String, f32)> {
         let zoom = self.goal.map_or(self.zoom, |g| g.2);
         [
-            (hex(self.spot).to_uppercase(), tr("Tab to copy"), 58.0, "#DDDDDD"),
-            (format!("{} \u{d7} {}", self.doc.base.w, self.doc.base.h), tr("Image size"), 28.0, "0000 \u{d7} 0000"),
-            (format!("{:.0}%", zoom * 100.0), tr("Zoom"), 28.0, "0000%"),
+            (hex(self.spot).to_uppercase(), tr("Tab to copy"), 62.0, "#DDDDDD"),
+            (format!("{} \u{d7} {}", self.doc.base.w, self.doc.base.h), tr("Image size"), 30.0, "0000 \u{d7} 0000"),
+            (format!("{:.0}%", zoom * 100.0), tr("Zoom"), 30.0, "0000%"),
         ]
         .into_iter()
         .map(|(v, n, pad, widest)| {
             // A fixed width, so the bar stays still while the values change.
-            let w = c.gpu.measure(widest, &ui_bold(13.0)).0.max(c.gpu.measure(&v, &ui_bold(13.0)).0).max(c.gpu.measure(&n, &ui_font(12.0)).0);
+            let w = c.gpu.measure(widest, &readout()).0.max(c.gpu.measure(&v, &readout()).0).max(c.gpu.measure(&n, &ui_font(12.0)).0);
             (v, n, w.ceil() + pad)
         })
         .collect()
@@ -1595,15 +1714,15 @@ impl Editor {
         let t = self.theme;
         let mut x = bar.r() - info.iter().map(|i| i.2).sum::<f32>();
         for (i, (v, n, w)) in info.iter().enumerate() {
-            let at = if i == 0 { x + 38.0 } else { x + 14.0 };
+            let at = if i == 0 { x + 40.0 } else { x + 15.0 };
             if i == 0 {
-                let p = (x + 18.0, bar.cy());
+                let p = (x + 20.0, bar.cy());
                 c.circle(p, 10.0, self.spot);
                 c.ring(p, 9.5, 1.0, mix(t.ink, t.surface, 0.3));
             } else {
                 c.fill(RectF::new(x, bar.cy() - 14.0, 1.0, 28.0), t.border);
             }
-            c.text(v, RectF::new(at, bar.cy() - 18.0, *w, 18.0), &ui_bold(13.0), t.ink, Align::Left);
+            c.text(v, RectF::new(at, bar.cy() - 18.0, *w, 18.0), &readout(), t.ink, Align::Left);
             c.text(n, RectF::new(at, bar.cy(), *w, 17.0), &ui_font(12.0), t.muted, Align::Left);
             x += w;
         }
@@ -1648,7 +1767,7 @@ impl Editor {
             Pop::Emoji => (12.0 * 34.0 + 12.0, 5.0 * 34.0 + 12.0),
             Pop::Cursor => (7.0 * 44.0 + 12.0, 2.0 * 44.0 + 12.0),
             Pop::Image => (210.0, 3.0 * 30.0 + 10.0),
-            Pop::More => (290.0, 526.0),
+            Pop::More => (290.0, if self.in_place { 526.0 } else { 484.0 }),
             Pop::Backdrop => (300.0, 388.0),
             Pop::None => return,
         };
@@ -1937,8 +2056,8 @@ impl Editor {
         let has = self.sel.is_some();
         let any = !self.doc.anns.is_empty();
         let rows: Vec<(&'static str, &str, &str, bool)> = vec![
-            ("push_pin", "Pin", "Ctrl+P", true),
-            ("content_copy", "Copy image", "Ctrl+C", true),
+            ("push_pin", "Pin", "Ctrl+P", self.in_place),
+            ("content_copy", "Copy image", "Ctrl+C", self.in_place),
             ("save", "Save as", "Ctrl+Shift+S", true),
             ("print", "Print", "Ctrl+Shift+P", true),
             ("file_open", "Open", "Ctrl+O", true),
@@ -1953,13 +2072,43 @@ impl Editor {
             ("close", "Close", "Esc", true),
         ];
         let mut picked = None;
+        let mut y = p.y + 5.0;
+        if !self.in_place {
+            // The tools that are not in the bar.
+            for (i, (tool, icon, tip, key, _)) in GROUPS[7].iter().enumerate() {
+                if ui.tool(c, RectF::new(p.x + 6.0 + i as f32 * 39.0, y, 39.0, 38.0), &t, icon, 0.0, self.tool == *tool, true, &format!("{} ({key})", tr(tip))) {
+                    self.pick(*tool, 0);
+                    self.popup_key += 1;
+                }
+            }
+            let more = [
+                ("document_scanner", format!("{} (Shift+T)", tr("Live text (O)").replace(" (O)", "")), self.live.is_some(), self.ocr != crate::config::OcrMode::Off),
+                ("auto_fix_high", format!("{} (Shift+F)", tr("Effects")), self.fx.is_some(), true),
+                ("wallpaper", tr("Backdrop"), self.doc.backdrop.on, true),
+            ];
+            for (i, (icon, tip, on, ready)) in more.into_iter().enumerate() {
+                if ui.tool(c, RectF::new(p.x + 6.0 + (i + 4) as f32 * 39.0, y, 39.0, 38.0), &t, icon, 0.0, on, ready, &tip) {
+                    match i {
+                        0 => self.toggle_ocr(),
+                        1 => self.toggle_fx(),
+                        _ => self.open(Pop::Backdrop, self.pop_anchor),
+                    }
+                }
+            }
+            c.fill(RectF::new(p.x + 10.0, y + 41.0, p.w - 20.0, 1.0), t.border);
+            y += 46.0;
+        }
         for (i, (icon, label, hint, on)) in rows.iter().enumerate() {
-            let r = RectF::new(p.x + 5.0, p.y + 5.0 + i as f32 * 28.0, p.w - 10.0, 27.0);
-            if ui.row(c, r, &t, Some(icon), &tr(label), hint, false, *on) {
+            // An editor window has these in its bar, or cannot do them.
+            if !self.in_place && matches!(i, 0 | 1 | 11) {
+                continue;
+            }
+            if ui.row(c, RectF::new(p.x + 5.0, y, p.w - 10.0, 27.0), &t, Some(icon), &tr(label), hint, false, *on) {
                 picked = Some(i);
             }
+            y += 28.0;
         }
-        let y = p.y + 5.0 + rows.len() as f32 * 28.0 + 4.0;
+        y += 4.0;
         c.fill(RectF::new(p.x + 10.0, y, p.w - 20.0, 1.0), t.border);
         let mut turn = None;
         for (i, (n, tip)) in [("rotate_left", "Rotate left"), ("rotate_right", "Rotate right"), ("flip", "Flip horizontally"), ("flip", "Flip vertically")].into_iter().enumerate() {
@@ -1972,7 +2121,7 @@ impl Editor {
             let r = RectF::new(p.r() - 78.0 + i as f32 * 36.0, y + 6.0, 34.0, 34.0);
             if ui.icon(c, r, &t, n, 0.0, t.dark == dark, true, &tr(if dark { "Dark" } else { "Light" })) {
                 self.prefs.dark = Some(dark);
-                self.theme = Theme::new(dark, t.accent);
+                self.theme = if self.in_place { Theme::new(dark, t.accent) } else { window_colors(dark) };
             }
         }
         let y = y + 48.0;
@@ -2130,4 +2279,17 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.prefs.save();
     }
+}
+
+fn readout() -> Font {
+    Font { weight: 500, ..ui_font(13.0) }
+}
+/// The theme of editor windows: light, until the user selects the other one in an editor.
+pub fn window_theme() -> Theme {
+    window_colors(Prefs::load().dark.unwrap_or(false))
+}
+fn window_colors(dark: bool) -> Theme {
+    let t = Theme::new(dark, system_accent());
+    // A lighter grey than the panels on the screen, so the bar does not look like a hole.
+    if dark { Theme { surface: rgb(0x1f1f21), border: rgb(0x3a3a3d), ..t } } else { t }
 }

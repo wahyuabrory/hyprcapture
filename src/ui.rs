@@ -34,7 +34,7 @@ impl Theme {
             ink,
             muted: mix(ink, surface, 0.62),
             hover: mix(ink, surface, 0.08),
-            selected: mix(accent, surface, 0.32),
+            selected: mix(ink, surface, if dark { 0.16 } else { 0.10 }),
             accent,
         }
     }
@@ -311,6 +311,32 @@ impl Ui {
         c.rrect(b, 6.0, alpha(t.selected, s));
         let press = self.anim(key ^ 2, held as u32 as f32, 70.0);
         c.icon(name, r, 22.0 - press * 2.0, rot, alpha(t.ink, if enabled { 1.0 } else { 0.35 }));
+        self.tooltip(key, r, tip);
+        click
+    }
+    /// A tool in the bar of an editor window: a smaller icon with more air than `icon`.
+    pub fn tool(&mut self, c: &Canvas, r: RectF, t: &Theme, name: &'static str, rot: f32, on: bool, enabled: bool, tip: &str) -> bool {
+        let key = id((name, r.x as i32, r.y as i32, tip));
+        let (hot, held, click) = self.behave(key, r, enabled);
+        let h = self.anim(key, (hot || held) as u32 as f32, 90.0);
+        let s = self.anim(key ^ 1, on as u32 as f32, 120.0);
+        let b = RectF::new(r.cx() - 17.0, r.cy() - 15.0, 34.0, 30.0);
+        c.rrect(b, 7.0, alpha(t.hover, h));
+        c.rrect(b, 7.0, alpha(t.selected, s));
+        let press = self.anim(key ^ 2, held as u32 as f32, 70.0);
+        c.icon(name, r, 19.0 - press * 1.5, rot, alpha(t.ink, if enabled { 1.0 } else { 0.3 }));
+        self.tooltip(key, r, tip);
+        click
+    }
+    /// A round colour to pick. The current one has a ring.
+    pub fn dot(&mut self, c: &Canvas, r: RectF, t: &Theme, col: Color, on: bool, tip: &str) -> bool {
+        let key = id((r.x as i32, r.y as i32, "dot"));
+        let (hot, held, click) = self.behave(key, r, true);
+        let h = self.anim(key, (hot || held) as u32 as f32, 90.0);
+        let s = self.anim(key ^ 1, on as u32 as f32, 120.0);
+        c.circle(r.center(), 7.5 + h, col);
+        c.ring(r.center(), 7.0 + h, 1.0, alpha(t.ink, 0.16));
+        c.ring(r.center(), 10.5, 1.5, alpha(t.ink, s));
         self.tooltip(key, r, tip);
         click
     }

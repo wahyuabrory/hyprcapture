@@ -240,7 +240,17 @@ impl Window {
             s.dc.SetTransform(&Matrix3x2::identity());
             s.dc.Clear(None);
             let c = Canvas::new(&g, s.dc.clone(), self.hdr);
-            let again = view.paint(&c, self);
+            let round = self.bare.get().is_some() && !IsZoomed(self.hwnd).as_bool();
+            let again = if round {
+                let (w, h) = self.size.get();
+                let (r, rad) = (RectF::new(0.0, 0.0, w as f32, h as f32), ROUND * self.scale());
+                let mut again = false;
+                c.layer(1.0, Some(&c.rrect_geometry(r, rad)), || again = view.paint(&c, self));
+                c.frame(r.inset(0.5), rad - 0.5, 1.0, alpha(rgb(0x808080), 0.38));
+                again
+            } else {
+                view.paint(&c, self)
+            };
             let r = s.dc.EndDraw(None, None);
             s.dc.SetTarget(None);
             r?;
@@ -255,6 +265,10 @@ impl Window {
     pub fn frameless(&self, min: (f32, f32)) {
         self.bare.set(Some(min));
         unsafe {
+            // Windows gives the shadow. The window draws its own edge, because the one of Windows is less round.
+            let (corner, none) = (DWMWCP_ROUND, 0xFFFFFFFEu32);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), 4);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_BORDER_COLOR, (&raw const none).cast(), 4);
             let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
@@ -304,6 +318,8 @@ impl Window {
 fn entry(h: HWND) -> Option<Entry> {
     WINDOWS.with_borrow(|m| m.get(&(h.0 as isize)).cloned())
 }
+/// Corner radius of a frameless window in DIP.
+const ROUND: f32 = 14.0;
 fn bare(h: HWND) -> Option<(f32, f32)> {
     entry(h).and_then(|e| e.0.bare.get())
 }

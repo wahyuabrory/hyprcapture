@@ -35,6 +35,7 @@ enum Kind {
     Name,
     Keys(fn(&mut Hotkeys) -> &mut String),
     Start,
+    Explorer,
     Button(&'static str, fn()),
 }
 struct Row {
@@ -49,6 +50,7 @@ pub struct Settings {
     tab: usize,
     error: String,
     start: bool,
+    explorer: bool,
     devices: (Vec<(String, String)>, Vec<(String, String)>),
     /// The shortcut row that waits for keys.
     listening: Option<usize>,
@@ -99,7 +101,7 @@ impl Settings {
             Ok(c) => (c, String::new()),
             Err(e) => (Config::default(), format!("{e:#}")),
         };
-        Self { cfg, ui: Ui::default(), theme: Theme::system(), tab: 0, error, start: crate::starts_with_windows(), devices: crate::audio::devices(), listening: None, hwnd: 0 }
+        Self { cfg, ui: Ui::default(), theme: Theme::system(), tab: 0, error, start: crate::starts_with_windows(), explorer: crate::explorer::active(), devices: crate::audio::devices(), listening: None, hwnd: 0 }
     }
     fn rows(&self) -> Vec<Row> {
         let c = &self.cfg;
@@ -196,6 +198,7 @@ impl Settings {
                 let mut v = vec![
                     row("Language", "", Kind::Choice(lang, i, |s, i| s.cfg.language = if i == 0 { "auto".into() } else { i18n::LANGS[i - 1].into() })),
                     row("Start with Windows", "", Kind::Start),
+                    row("Show in File Explorer", "Right-click an image or a video to edit it here", Kind::Explorer),
                     row("Remember the toolbar choices", "", Kind::Toggle(|c| &mut c.remember_settings)),
                     row("Text recognition", "", Kind::Choice(vec!["Windows".into(), "Tesseract".into(), "PaddleOCR".into(), tr("Own command")], c.ocr_engine.index(), |s, i| s.cfg.ocr_engine = OcrEngine::ALL[i])),
                 ];
@@ -305,6 +308,14 @@ impl Settings {
             Kind::Start => {
                 if ui.toggle(c, r, &t, "", &mut self.start) {
                     crate::set_start(self.start);
+                }
+            }
+            Kind::Explorer => {
+                if ui.toggle(c, r, &t, "", &mut self.explorer) {
+                    if let Err(e) = crate::explorer::set(self.explorer) {
+                        self.error = format!("{e:#}");
+                        self.explorer = crate::explorer::active();
+                    }
                 }
             }
             Kind::Choice(items, cur, set) => {

@@ -2,7 +2,7 @@
 use crate::ann::Tool;
 use crate::capture::{cursor_pos, monitors};
 use crate::config::*;
-use crate::editor::{Act, Editor, TOP};
+use crate::editor::{Act, Editor, TOP, window_theme};
 use crate::gfx::*;
 use crate::i18n::tr;
 use crate::img::{Image, Rect};
@@ -77,18 +77,22 @@ pub fn open(img: Image, path: Option<PathBuf>) {
     let c = cursor_pos();
     let Some(m) = mons.iter().find(|m| m.rect.has(c.0, c.1)).or(mons.first()) else { return };
     let s = m.scale;
-    let w = ((img.w as f32 + 96.0 * s).max(1220.0 * s) as i32).min((m.work.w as f32 * 0.86) as i32);
-    let h = ((img.h as f32 + 220.0 * s).max(640.0 * s) as i32).min((m.work.h as f32 * 0.88) as i32);
+    // The picture fills the window under the bar.
+    let (iw, ih, top) = (img.w as f32, img.h as f32, TOP * s);
+    let (mw, mh) = (m.work.w as f32 * 0.86, m.work.h as f32 * 0.88);
+    let k = (mw / iw).min((mh - top) / ih).min(1.0);
+    let (w, h) = ((iw * k).max(960.0 * s).min(mw).round() as i32, ((ih * k).max(420.0 * s) + top).min(mh).round() as i32);
     let r = Rect::new(m.work.x + (m.work.w - w) / 2, m.work.y + (m.work.h - h) / 2, w, h);
     let mut ed = Editor::new(img, &cfg);
     ed.hdr = m.hdr;
+    ed.theme = window_theme();
     let dark = ed.theme.dark;
     let v = Rc::new(RefCell::new(EditWin { ed, ui: Ui::default(), cfg, path, saved: false, fitted: false }));
     match Window::open(Options { title: "HyprCapture", rect: r, style: WS_OVERLAPPEDWINDOW, ex: WINDOW_EX_STYLE(0), hdr: m.hdr }, v.clone()) {
         Ok(w) => unsafe {
             let on = BOOL(dark as i32);
             let _ = DwmSetWindowAttribute(w.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&on as *const BOOL).cast(), 4);
-            w.frameless((820.0, 480.0));
+            w.frameless((640.0, 480.0));
             DragAcceptFiles(w.hwnd, true);
             register(&w, &v);
             v.borrow().title(&w);
@@ -102,6 +106,9 @@ pub fn open_file(p: PathBuf) {
     if crate::vidwin::is_video(&p) {
         return crate::vidwin::open(p);
     }
+    open_picture(p);
+}
+pub fn open_picture(p: PathBuf) {
     match Image::load(&p) {
         Ok(i) => open(i, Some(p)),
         Err(e) => output::toast(&tr("Cannot open the image"), &format!("{e:#}"), None),
@@ -243,7 +250,7 @@ impl View for EditWin {
         if !std::mem::replace(&mut self.fitted, true) {
             self.ed.fit(false);
         }
-        c.fill(all, if t.dark { rgb(0x0f0f10) } else { rgb(0xf4f4f5) });
+        c.fill(all, if t.dark { rgb(0x161618) } else { rgb(0xf7f7f8) });
         let mut a = self.ed.paint_canvas(c, s);
         let mut ui = std::mem::take(&mut self.ui);
         a |= ui.frame(c, s, |ui, c| self.ed.paint_ui(ui, c, w));

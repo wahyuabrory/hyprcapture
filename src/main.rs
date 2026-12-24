@@ -9,6 +9,7 @@ mod config;
 mod doc;
 mod editor;
 mod editwin;
+mod explorer;
 mod fx;
 mod fxpanel;
 mod gfx;
@@ -271,6 +272,11 @@ fn command(args: &[String], reply: Option<output::Reply>) -> Result<()> {
         "record-stop" => record::stop(),
         "cancel" => overlay::cancel(),
         "settings" => settings::open(),
+        "explorer" => match args.get(2).map(String::as_str) {
+            Some("on") => explorer::set(true)?,
+            Some("off") => explorer::set(false)?,
+            _ => return Err(Usage("explorer needs on or off".into()).into()),
+        },
         "reload" => reload_and_tell(),
         "quit" => quit(),
         v => return Err(Usage(format!("unknown command {v}")).into()),

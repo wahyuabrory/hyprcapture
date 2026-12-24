@@ -48,6 +48,12 @@ The keys are the same as in ShareX: V select, R rectangle, E ellipse, L line, A 
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+C copy the image, Ctrl+Shift+C copy the drawing, Ctrl+S save, Ctrl+Shift+S save with a new name, Ctrl+P pin, Ctrl+Shift+P print, Shift+Delete clear.
 Keys that ShareX does not have: Shift+H freehand highlighter, Shift+T live text, Shift+F effects, Q color.
 
+The options of a tool are in the strip at the bottom of the window. The other tools, the light and dark look and the picture size are in the "..." menu.
+
+## File Explorer
+
+Turn on "Show in File Explorer" in Settings, App. Then right-click an image or a video and select "Open with", HyprCapture, or "Edit with HyprCapture" under "Show more options". `hcap explorer on` and `hcap explorer off` do the same.
+
 ## Video editor
 
 Click the thumbnail of a recording to open it. Drag the two handles to trim it. You can also change the speed, remove the sound, change the format, or send one frame to the picture editor.

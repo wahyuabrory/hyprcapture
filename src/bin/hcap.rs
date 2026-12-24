@@ -21,6 +21,7 @@ hcap: control HyprCapture
   hcap ocr                                select an area and copy its text
   hcap state [--follow]                   recording state as JSON
   hcap settings                           open the settings
+  hcap explorer on | off                  edit files from the right-click menu
   hcap cancel | reload | quit
 
 Exit codes: 0 done, 1 cancelled, 2 error, 64 usage.";
