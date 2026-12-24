@@ -611,7 +611,7 @@ impl<'a> Canvas<'a> {
             }
         }
     }
-    /// Material Symbols icon, tinted, centred in `r`.
+    /// An icon from `tools/icons.py`, tinted, centred in `r`.
     pub fn icon(&self, name: &'static str, r: RectF, size: f32, rot: f32, c: Color) {
         unsafe {
             let doc = {
@@ -629,9 +629,7 @@ impl<'a> Canvas<'a> {
             };
             if let Ok(root) = doc.GetRoot() {
                 let col = self.color([c[0], c[1], c[2], 1.0]);
-                for a in [w!("fill"), w!("stroke")] {
-                    let _ = root.SetAttributeValue2(a, D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR, &col as *const _ as *const _, size_of::<D2D1_COLOR_F>() as u32);
-                }
+                let _ = root.SetAttributeValue2(w!("fill"), D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR, &col as *const _ as *const _, size_of::<D2D1_COLOR_F>() as u32);
             }
             let k = size / 24.0;
             let m = Matrix3x2::translation(-12.0, -12.0) * Matrix3x2::scale(k, k) * Matrix3x2::rotation(rot) * Matrix3x2::translation(r.cx(), r.cy());
