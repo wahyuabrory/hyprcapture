@@ -2,7 +2,10 @@
 #[path = "../pipe.rs"]
 mod pipe;
 use std::io::{IsTerminal, Write};
-use std::os::windows::process::CommandExt;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{HSTRING, w};
 
 const HELP: &str = "\
 hcap: control HyprCapture
@@ -87,8 +90,14 @@ fn connect(verb: &str) -> std::io::Result<pipe::Client> {
         Err(_) => {}
     }
     let exe = std::env::current_exe()?.with_file_name("hyprcapture.exe");
-    const DETACHED: u32 = 0x8;
-    std::process::Command::new(&exe).arg("--background").creation_flags(DETACHED).spawn()?;
+    // ShellExecute routes through Appinfo so a uiAccess="true" binary launches without error 740.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(exe.as_path()), w!("--background"), None, SW_HIDE);
+        if r.0 as isize <= 32 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(50));

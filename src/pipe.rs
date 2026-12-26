@@ -5,9 +5,12 @@ use std::io::{BufRead, BufReader, Result, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::FromRawHandle;
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::*;
+use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Pipes::*;
-use windows::core::HSTRING;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{HSTRING, PWSTR};
 
 fn name() -> String {
     // The session number keeps two signed-in users apart.
@@ -17,6 +20,45 @@ fn name() -> String {
     }
     format!(r"\\.\pipe\hyprcapture-{s}")
 }
+
+struct PipeSd(PSECURITY_DESCRIPTOR);
+impl Drop for PipeSd {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+}
+
+/// Allow the current user at Medium integrity (and SYSTEM/Admins) to connect when the server runs with UIAccess or elevated.
+fn pipe_security() -> Option<(PipeSd, SECURITY_ATTRIBUTES)> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        let ok = needed > 0 && GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), needed, &mut needed).is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut sid_ptr = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr).ok()?;
+        let sid = sid_ptr.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_ptr.0.cast())));
+        let sid = sid?;
+        let sddl = format!("D:(A;;GRGW;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None).ok()?;
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+        Some((PipeSd(sd), sa))
+    }
+}
+
 pub struct Client(BufReader<File>);
 impl Client {
     pub fn open() -> Result<Client> {
@@ -44,8 +86,10 @@ impl Client {
 pub fn serve(f: impl Fn(Vec<String>, File) + Send + Sync + Clone + 'static) {
     std::thread::spawn(move || {
         let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
+        let sec = pipe_security();
         loop {
-            let h = unsafe { CreateNamedPipeW(&HSTRING::from(name()), PIPE_ACCESS_DUPLEX | first, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 4096, 65536, 0, None) };
+            let sa = sec.as_ref().map(|(_, sa)| sa as *const SECURITY_ATTRIBUTES);
+            let h = unsafe { CreateNamedPipeW(&HSTRING::from(name()), PIPE_ACCESS_DUPLEX | first, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 4096, 65536, 0, sa) };
             if h.is_invalid() {
                 eprintln!("pipe: {}", std::io::Error::last_os_error());
                 return;

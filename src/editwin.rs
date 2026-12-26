@@ -95,6 +95,10 @@ pub fn open(img: Image, path: Option<PathBuf>) {
             w.frameless((640.0, 480.0));
             w.free_scroll();
             DragAcceptFiles(w.hwnd, true);
+            // Allow file drops from File Explorer (Medium IL) when running with UIAccess or elevated.
+            for msg in [WM_DROPFILES, WM_COPYDATA, 0x0049] {
+                let _ = ChangeWindowMessageFilterEx(w.hwnd, msg, MSGFLT_ALLOW, None);
+            }
             register(&w, &v);
             v.borrow().title(&w);
             w.show(true);

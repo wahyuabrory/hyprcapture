@@ -197,7 +197,14 @@ pub fn quick(req: Request) {
             let wins = windows(&mons);
             let i = wins.iter().find(|w| w.hwnd == front).or(wins.first()).ok_or_else(|| anyhow::anyhow!("There is no window to capture"))?;
             let m = monitor_of(&mons, i.rect);
-            let img = grab(Source::Window(i.hwnd), cfg.include_cursor, m.hdr)?;
+            let img = match grab(Source::Window(i.hwnd), cfg.include_cursor, m.hdr) {
+                Ok(img) => img,
+                Err(e) => {
+                    crate::log(&format!("window picture: {e:#}"));
+                    let shots = grab_monitors(&mons, cfg.include_cursor).into_iter().collect::<Result<Vec<_>>>()?;
+                    stitch(&mons, &shots, i.rect)
+                }
+            };
             let behind = (cfg.window_background == WindowBg::Real).then(|| grab_monitors(&mons, false).into_iter().collect::<Result<Vec<_>>>()).transpose()?;
             vec![compose(i, &img, &cfg, m, |r| behind.as_ref().map(|b| stitch(&mons, b, r)))?.0]
         } else {
