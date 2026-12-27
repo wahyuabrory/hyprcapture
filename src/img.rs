@@ -254,12 +254,12 @@ impl Image {
         }
         Ok(())
     }
-    pub fn png(&self) -> Result<Vec<u8>> {
+    fn encode_mem(&self, container: &GUID) -> Result<Vec<u8>> {
         unsafe {
             let mem = windows::Win32::UI::Shell::SHCreateMemStream(None).context("no memory stream")?;
             let s = wic().CreateStream()?;
             s.InitializeFromIStream(&mem)?;
-            self.encode_to(&s, &GUID_ContainerFormatPng)?;
+            self.encode_to(&s, container)?;
             use windows::Win32::System::Com::*;
             let mut stat = STATSTG::default();
             mem.Stat(&mut stat, STATFLAG_NONAME)?;
@@ -270,6 +270,12 @@ impl Image {
             out.truncate(got as usize);
             Ok(out)
         }
+    }
+    pub fn png(&self) -> Result<Vec<u8>> {
+        self.encode_mem(&GUID_ContainerFormatPng)
+    }
+    pub fn jpeg(&self) -> Result<Vec<u8>> {
+        self.over_white().encode_mem(&GUID_ContainerFormatJpeg)
     }
     /// The extension chooses the format: png, jpg, bmp, tif. The file appears only when complete.
     pub fn save(&self, path: &Path) -> Result<()> {

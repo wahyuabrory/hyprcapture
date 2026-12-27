@@ -153,8 +153,17 @@ impl View for Pin {
 fn save(owner: isize, img: &Image, hdr: Option<f32>) {
     let cfg = crate::config::Config::load().unwrap_or_default();
     let name = output::file_name(&cfg, &Default::default());
-    if let Some(p) = output::ask_save(windows::Win32::Foundation::HWND(owner as *mut _), &name, img.hdr.is_some()) {
-        if let Err(e) = output::write(img, &p, hdr) {
+    if let Some(pick) = output::ask_save(windows::Win32::Foundation::HWND(owner as *mut _), &name, img.hdr.is_some()) {
+        if pick.is_pdf() {
+            let img = img.clone();
+            crate::gfx::work(move || {
+                if let Err(e) = output::write_pdf(&img, &pick.path, pick.pdf_ocr) {
+                    output::toast(&crate::i18n::tr("Could not save the image. Check the output directory and try again."), &format!("{e:#}"), None);
+                }
+            });
+            return;
+        }
+        if let Err(e) = output::write(img, &pick.path, hdr) {
             output::toast(&crate::i18n::tr("Could not save the image. Check the output directory and try again."), &format!("{e:#}"), None);
         }
     }

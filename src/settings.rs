@@ -22,7 +22,7 @@ const TABS: [(&str, &str); 5] = [("select_all", "Capture"), ("save", "Save"), ("
 const SECONDS: [u32; 5] = [3, 5, 10, 20, 60];
 const COUNTDOWN: [u32; 4] = [0, 3, 5, 10];
 const LIMITS: [u32; 7] = [0, 5, 10, 30, 60, 300, 600];
-const TYPES: [&str; 4] = ["png", "jpg", "bmp", "tif"];
+const TYPES: [&str; 5] = ["png", "jpg", "bmp", "tif", "pdf"];
 
 enum Kind {
     /// The two pictures: with space, app only.
@@ -140,7 +140,7 @@ impl Settings {
                     row("Save to a file", "", Kind::Toggle(|c| &mut c.save)),
                     Row { title: "Folder", help: expand(&c.save_dir).display().to_string(), kind: Kind::Folder(|c| &mut c.save_dir) },
                     row("File name", "%Y-%m-%d is the date, %H%M%S is the time", Kind::Name),
-                    row("Format", "", Kind::Choice(["PNG", "JPEG", "BMP", "TIFF"].map(String::from).to_vec(), i, |s, i| {
+                    row("Format", "", Kind::Choice(["PNG", "JPEG", "BMP", "TIFF", "PDF (OCR)"].map(String::from).to_vec(), i, |s, i| {
                         let p = std::path::Path::new(&s.cfg.filename_template).with_extension(TYPES[i]);
                         s.cfg.filename_template = p.to_string_lossy().into();
                     })),

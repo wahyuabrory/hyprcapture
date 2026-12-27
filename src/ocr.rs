@@ -97,18 +97,12 @@ pub fn recognise(img: &Image, c: &Config) -> Result<Page> {
     }?;
     Ok(page)
 }
-fn by_windows(img: &Image, langs: &str) -> Result<Page> {
-    let max = Windows::MaxImageDimension()? as i32;
+fn by_windows_one(engine: &Windows, img: &Image, max: i32) -> Result<Page> {
     // Small interface text reads better at twice the size.
     let k = if img.w.max(img.h) * 2 <= max && (img.w as i64 * img.h as i64) < 9_000_000 { 2.0 } else { (max as f32 / img.w.max(img.h) as f32).min(1.0) };
     let big = if k == 1.0 { img.sdr() } else { img.sdr().scaled((img.w as f32 * k) as i32, (img.h as f32 * k) as i32)? };
     let buf = CryptographicBuffer::CreateFromByteArray(&big.px)?;
     let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buf, BitmapPixelFormat::Bgra8, big.w, big.h, BitmapAlphaMode::Premultiplied)?;
-    let own = langs.split(['+', ',', ' ']).filter(|l| l.contains('-') || l.len() == 2).find_map(|l| {
-        let l = Language::CreateLanguage(&HSTRING::from(l)).ok()?;
-        Windows::TryCreateFromLanguage(&l).ok()
-    });
-    let engine = own.map_or_else(Windows::TryCreateFromUserProfileLanguages, Ok).context("Install an OCR language in Windows Settings > Time & language")?;
     let out = engine.RecognizeAsync(&bmp)?.join()?;
     let mut page = Page::default();
     for l in out.Lines()? {
@@ -117,7 +111,48 @@ fn by_windows(img: &Image, langs: &str) -> Result<Page> {
             let r = w.BoundingRect()?;
             line.words.push(Word { text: w.Text()?.to_string(), r: RectF::new(r.X / k, r.Y / k, r.Width / k, r.Height / k) });
         }
-        page.lines.push(line);
+        if !line.words.is_empty() {
+            page.lines.push(line);
+        }
+    }
+    Ok(page)
+}
+fn by_windows(img: &Image, langs: &str) -> Result<Page> {
+    let max = Windows::MaxImageDimension()? as i32;
+    let own = langs.split(['+', ',', ' ']).filter(|l| l.contains('-') || l.len() == 2).find_map(|l| {
+        let l = Language::CreateLanguage(&HSTRING::from(l)).ok()?;
+        Windows::TryCreateFromLanguage(&l).ok()
+    });
+    let engine = own.map_or_else(Windows::TryCreateFromUserProfileLanguages, Ok).context("Install an OCR language in Windows Settings > Time & language")?;
+    if img.h <= max {
+        return by_windows_one(&engine, img, max);
+    }
+    // Tall scrolling captures exceed MaxImageDimension; OCR in overlapping vertical strips at full clarity.
+    let tile_h = if img.w * 2 <= max { (max / 2).clamp(800, 1800) } else { max.min(2400) };
+    let overlap = 120.min(tile_h / 4);
+    let step = (tile_h - overlap).max(1);
+    let mut page = Page::default();
+    let mut y0 = 0;
+    while y0 < img.h {
+        let y1 = (y0 + tile_h).min(img.h);
+        let own_top = if y0 == 0 { f32::NEG_INFINITY } else { y0 as f32 + overlap as f32 * 0.5 };
+        let own_bot = if y1 >= img.h { f32::INFINITY } else { (y0 + step) as f32 + overlap as f32 * 0.5 };
+        let strip = img.crop(crate::img::Rect::new(0, y0, img.w, y1 - y0));
+        let sub = by_windows_one(&engine, &strip, max)?;
+        for mut line in sub.lines {
+            for w in &mut line.words {
+                w.r.y += y0 as f32;
+            }
+            let r = line.rect();
+            let cy = r.y + r.h * 0.5;
+            if cy >= own_top && cy < own_bot {
+                page.lines.push(line);
+            }
+        }
+        if y1 >= img.h {
+            break;
+        }
+        y0 += step;
     }
     Ok(page)
 }

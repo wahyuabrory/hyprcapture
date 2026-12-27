@@ -24,6 +24,7 @@ pub enum Act {
     Cancel,
     Save,
     SaveAs,
+    ExportPdf,
     Copy,
     Pin,
     Print,
@@ -1839,7 +1840,7 @@ impl Editor {
             Pop::Emoji => (12.0 * 34.0 + 12.0, 5.0 * 34.0 + 12.0),
             Pop::Cursor => (7.0 * 44.0 + 12.0, 2.0 * 44.0 + 12.0),
             Pop::Image => (210.0, 3.0 * 30.0 + 10.0),
-            Pop::More => (290.0, if self.in_place { 526.0 } else { 484.0 }),
+            Pop::More => (290.0, if self.in_place { 554.0 } else { 512.0 }),
             Pop::Backdrop => (300.0, 388.0),
             Pop::None => return,
         };
@@ -2131,6 +2132,7 @@ impl Editor {
             ("push_pin", "Pin", "Ctrl+P", self.in_place),
             ("content_copy", "Copy image", "Ctrl+C", self.in_place),
             ("save", "Save as", "Ctrl+Shift+S", true),
+            ("document_scanner", "Export PDF (OCR)", "", true),
             ("print", "Print", "Ctrl+Shift+P", true),
             ("file_open", "Open", "Ctrl+O", true),
             ("note_add", "New image", "Ctrl+N", true),
@@ -2172,7 +2174,7 @@ impl Editor {
         }
         for (i, (icon, label, hint, on)) in rows.iter().enumerate() {
             // An editor window has these in its bar, or cannot do them.
-            if !self.in_place && matches!(i, 0 | 1 | 11) {
+            if !self.in_place && matches!(i, 0 | 1 | 12) {
                 continue;
             }
             if ui.row(c, RectF::new(p.x + 5.0, y, p.w - 10.0, 27.0), &t, Some(icon), &tr(label), hint, false, *on) {
@@ -2231,17 +2233,18 @@ impl Editor {
                 0 => self.acts.push(Act::Pin),
                 1 => self.acts.push(Act::Copy),
                 2 => self.acts.push(Act::SaveAs),
-                3 => self.acts.push(Act::Print),
-                4 => self.acts.push(Act::Open),
-                5 => self.acts.push(Act::New),
-                6 => self.fit(true),
-                7 => self.order(2),
-                8 => self.order(-2),
-                9 => self.flatten(),
-                10 => self.clear(),
-                12 if self.in_place => self.acts.push(Act::Scroll),
-                12 => self.acts.push(Act::Confirm),
-                13 => self.acts.push(Act::Cancel),
+                3 => self.acts.push(Act::ExportPdf),
+                4 => self.acts.push(Act::Print),
+                5 => self.acts.push(Act::Open),
+                6 => self.acts.push(Act::New),
+                7 => self.fit(true),
+                8 => self.order(2),
+                9 => self.order(-2),
+                10 => self.flatten(),
+                11 => self.clear(),
+                13 if self.in_place => self.acts.push(Act::Scroll),
+                13 => self.acts.push(Act::Confirm),
+                14 => self.acts.push(Act::Cancel),
                 _ => self.acts.push(Act::Reselect),
             }
         }

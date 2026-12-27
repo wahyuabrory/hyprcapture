@@ -161,16 +161,37 @@ impl EditWin {
             Act::Cancel => self.leave(w),
             Act::Save => match self.path.clone() {
                 // Only an opened file is written in place.
-                Some(p) => match self.ed.doc.render(self.ed.hdr).and_then(|i| output::write(&i, &p, self.ed.hdr)) {
-                    Ok(()) => {
-                        self.saved = true;
-                        self.ed.say(tr("Saved"));
+                Some(p) => match self.ed.doc.render(self.ed.hdr) {
+                    Ok(img) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) => {
+                        self.ed.say(tr("Saving PDF..."));
+                        let ui = Remote::new();
+                        let hdr = self.ed.hdr;
+                        crate::gfx::work(move || {
+                            let r = output::write(&img, &p, hdr);
+                            ui.run(move || {
+                                with_view(h, |v, _| match r {
+                                    Ok(()) => {
+                                        v.saved = true;
+                                        v.ed.say(tr("Saved"));
+                                    }
+                                    Err(e) => v.ed.say(format!("{e:#}")),
+                                });
+                            });
+                        });
                     }
+                    Ok(img) => match output::write(&img, &p, self.ed.hdr) {
+                        Ok(()) => {
+                            self.saved = true;
+                            self.ed.say(tr("Saved"));
+                        }
+                        Err(e) => self.ed.say(format!("{e:#}")),
+                    },
                     Err(e) => self.ed.say(format!("{e:#}")),
                 },
-                None => self.save_as(h),
+                None => self.save_as(h, false),
             },
-            Act::SaveAs => self.save_as(h),
+            Act::SaveAs => self.save_as(h, false),
+            Act::ExportPdf => self.save_as(h, true),
             Act::Copy => match self.ed.doc.render(None).and_then(|i| crate::clip::set_image(&i, None)) {
                 Ok(()) => self.ed.say(tr("Copied")),
                 Err(e) => self.ed.say(format!("{e:#}")),
@@ -195,7 +216,7 @@ impl EditWin {
         }
         w.redraw();
     }
-    fn save_as(&mut self, h: isize) {
+    fn save_as(&mut self, h: isize, pdf_only: bool) {
         let img = match self.ed.doc.render(self.ed.hdr) {
             Ok(i) => i,
             Err(e) => return self.ed.say(format!("{e:#}")),
@@ -206,11 +227,31 @@ impl EditWin {
         };
         let hdr = self.ed.hdr;
         defer(move || {
-            let Some(p) = output::ask_save(hwnd(h), &name, img.hdr.is_some()) else { return };
-            let r = output::write(&img, &p, hdr);
+            let pick = if pdf_only { output::ask_save_pdf(hwnd(h), &name) } else { output::ask_save(hwnd(h), &name, img.hdr.is_some()) };
+            let Some(pick) = pick else { return };
+            if pick.is_pdf() {
+                with_view(h, |v, _| v.ed.say(tr(if pick.pdf_ocr { "Saving searchable PDF..." } else { "Saving PDF..." })));
+                let ui = Remote::new();
+                crate::gfx::work(move || {
+                    let r = output::write_pdf(&img, &pick.path, pick.pdf_ocr);
+                    ui.run(move || {
+                        with_view(h, |v, w| match r {
+                            Ok(()) => {
+                                v.path = Some(pick.path);
+                                v.saved = true;
+                                v.title(w);
+                                v.ed.say(tr("Saved"));
+                            }
+                            Err(e) => v.ed.say(format!("{e:#}")),
+                        });
+                    });
+                });
+                return;
+            }
+            let r = output::write(&img, &pick.path, hdr);
             with_view(h, |v, w| match r {
                 Ok(()) => {
-                    v.path = Some(p);
+                    v.path = Some(pick.path);
                     v.saved = true;
                     v.title(w);
                     v.ed.say(tr("Saved"));

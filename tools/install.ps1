@@ -51,8 +51,10 @@ if ($ElevatedStep) {
         }
         $srcApp = Join-Path $BuildDir "hyprcapture.exe"
         $srcCli = Join-Path $BuildDir "hcap.exe"
+        $srcLauncher = Join-Path $BuildDir "hyprcapture-launcher.exe"
         if (-not (Test-Path $srcApp)) { throw "Missing $srcApp. Build with: cargo build --release --features uiaccess" }
         if (-not (Test-Path $srcCli)) { throw "Missing $srcCli. Build with: cargo build --release --features uiaccess" }
+        if (-not (Test-Path $srcLauncher)) { throw "Missing $srcLauncher. Build with: cargo build --release --features uiaccess" }
 
         Get-Process -Name hyprcapture -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep -Milliseconds 300
@@ -62,10 +64,12 @@ if ($ElevatedStep) {
 
         $dstApp = Join-Path $InstallDir "hyprcapture.exe"
         $dstCli = Join-Path $InstallDir "hcap.exe"
+        $dstLauncher = Join-Path $InstallDir "hyprcapture-launcher.exe"
         Copy-Item -LiteralPath $srcApp -Destination $dstApp -Force
         Copy-Item -LiteralPath $srcCli -Destination $dstCli -Force
+        Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
 
-        foreach ($f in @($dstApp, $dstCli)) {
+        foreach ($f in @($dstApp, $dstCli, $dstLauncher)) {
             $sig = Set-AuthenticodeSignature -FilePath $f -Certificate $cert -HashAlgorithm SHA256
             if ($sig.Status -ne "Valid") {
                 throw "Code signing failed for ${f}: $($sig.Status) ($($sig.StatusMessage))"
@@ -105,6 +109,7 @@ Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
 
 $installedApp = Join-Path $InstallDir "hyprcapture.exe"
 $installedCli = Join-Path $InstallDir "hcap.exe"
+$installedLauncher = Join-Path $InstallDir "hyprcapture-launcher.exe"
 
 # Update Start Menu shortcut
 $lnkPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\HyprCapture.lnk"
@@ -115,22 +120,53 @@ $lnk.WorkingDirectory = $InstallDir
 $lnk.IconLocation = "$installedApp,0"
 $lnk.Save()
 
-# Update Startup registry value if currently enabled
+# Update Startup: migrate legacy HKCU\Run entry or existing logon task to a fast Task Scheduler logon task
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (Get-ItemProperty -Path $runKey -Name "HyprCapture" -ErrorAction SilentlyContinue) {
-    Set-ItemProperty -Path $runKey -Name "HyprCapture" -Value "`"$installedApp`" --background"
+$hasRunKey = $null -ne (Get-ItemProperty -Path $runKey -Name "HyprCapture" -ErrorAction SilentlyContinue)
+$hasTask = $null -ne (Get-ScheduledTask -TaskPath '\HyprCapture\' -TaskName 'HyprCapture Open at Login' -ErrorAction SilentlyContinue)
+if ($hasRunKey -or $hasTask) {
+    $user = & "$env:SystemRoot\System32\whoami.exe"
+    $sid = (& "$env:SystemRoot\System32\whoami.exe" /user /fo csv | ConvertFrom-Csv).SID
+    $taskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>HyprCapture</Author>
+    <Description>Starts HyprCapture immediately when you sign in to Windows.</Description>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$sid</UserId>
+      <LogonType>InteractiveToken</LogonType>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <Priority>4</Priority>
+  </Settings>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>$user</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$installedLauncher</Command>
+      <WorkingDirectory>$InstallDir</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    Register-ScheduledTask -TaskPath '\HyprCapture\' -TaskName 'HyprCapture Open at Login' -Xml $taskXml -Force | Out-Null
+    Remove-ItemProperty -Path $runKey -Name "HyprCapture" -ErrorAction SilentlyContinue
 }
 
-# Launch through explorer.exe so Appinfo grants UIAccess with no UAC prompt and the app stays detached from the caller's job object.
-$tmpLnk = Join-Path $env:TEMP ("hyprcapture-launch-" + [guid]::NewGuid().ToString("N") + ".lnk")
-$launch = $shell.CreateShortcut($tmpLnk)
-$launch.TargetPath = $installedApp
-$launch.Arguments = "--background"
-$launch.WorkingDirectory = $InstallDir
-$launch.Save()
-Start-Process -FilePath "explorer.exe" -ArgumentList "`"$tmpLnk`""
+# Launch via the non-UIAccess launcher (which calls ShellExecuteW so Appinfo grants UIAccess with no UAC prompt).
+Start-Process -FilePath $installedLauncher -WorkingDirectory $InstallDir
 Start-Sleep -Seconds 1
-Remove-Item -LiteralPath $tmpLnk -ErrorAction SilentlyContinue
 
 # Refresh File Explorer integration if enabled.
 if (Test-Path "HKCU:\Software\Classes\HyprCapture.File\shell\open\command") {

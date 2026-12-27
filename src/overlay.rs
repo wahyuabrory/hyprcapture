@@ -651,13 +651,27 @@ impl Overlay {
                 self.sel = Rect::default();
                 self.theme = Theme::system();
             }
-            Act::SaveAs => match ed.doc.render(hdr) {
+            Act::SaveAs | Act::ExportPdf => match ed.doc.render(hdr) {
                 Ok(img) => {
                     let name = output::file_name(&self.cfg, &self.meta_of(t));
                     let h = w.hwnd.0 as isize;
+                    let pdf_only = a == Act::ExportPdf;
                     defer(move || {
-                        let Some(p) = output::ask_save(HWND(h as *mut _), &name, img.hdr.is_some()) else { return };
-                        match output::write(&img, &p, hdr) {
+                        let pick = if pdf_only { output::ask_save_pdf(HWND(h as *mut _), &name) } else { output::ask_save(HWND(h as *mut _), &name, img.hdr.is_some()) };
+                        let Some(pick) = pick else { return };
+                        if pick.is_pdf() {
+                            with_editor(h, |ed| ed.say(tr(if pick.pdf_ocr { "Saving searchable PDF..." } else { "Saving PDF..." })));
+                            let ui = Remote::new();
+                            crate::gfx::work(move || {
+                                let r = output::write_pdf(&img, &pick.path, pick.pdf_ocr);
+                                ui.run(move || match r {
+                                    Ok(()) => cancel(),
+                                    Err(e) => with_editor(h, |ed| ed.say(format!("{e:#}"))),
+                                });
+                            });
+                            return;
+                        }
+                        match output::write(&img, &pick.path, hdr) {
                             Ok(()) => cancel(),
                             Err(e) => with_editor(h, |ed| ed.say(format!("{e:#}"))),
                         }

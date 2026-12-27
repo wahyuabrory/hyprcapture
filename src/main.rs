@@ -20,6 +20,7 @@ mod menu;
 mod ocr;
 mod output;
 mod overlay;
+mod pdf;
 mod pin;
 mod pipe;
 mod record;
@@ -63,6 +64,7 @@ pub fn log(s: &str) {
 
 const WM_TRAY: u32 = WM_APP + 10;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const STARTUP_TASK: &str = r"\HyprCapture\HyprCapture Open at Login";
 thread_local! {
     static KEYS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(vec![]) };
     /// Shortcuts that another program holds.
@@ -380,21 +382,99 @@ pub fn set_tray(tip: &str) {
         }
     }
 }
+fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).output()
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
 pub fn starts_with_windows() -> bool {
+    if schtasks(&["/Query", "/TN", STARTUP_TASK]).is_ok_and(|o| o.status.success()) {
+        return true;
+    }
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 pub fn set_start(on: bool) {
+    // Always clear the legacy HKCU\Run entry so Explorer does not queue a slow duplicate launch.
     unsafe {
-        let r = if on {
-            let v = win::wide(&format!("\"{}\" --background", std::env::current_exe().unwrap_or_default().display()));
-            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"), REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32)
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"))
-        };
-        if r.is_err() {
-            log(&format!("start with Windows: {r:?}"));
-        }
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("HyprCapture"));
     }
+    if !on {
+        let _ = schtasks(&["/Delete", "/TN", STARTUP_TASK, "/F"]);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let launcher = exe.with_file_name("hyprcapture-launcher.exe");
+    let (cmd, args_xml) = if launcher.is_file() {
+        (launcher, String::new())
+    } else {
+        (exe.clone(), "\n      <Arguments>--background</Arguments>".into())
+    };
+    let dir = cmd.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!("{d}\\{u}"),
+        (_, Ok(u)) if !u.is_empty() => u,
+        _ => {
+            log("start with Windows: missing USERNAME");
+            return;
+        }
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Author>HyprCapture</Author>\r\n\
+    <Description>Starts HyprCapture immediately when you sign in to Windows.</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{user}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <UserId>{user}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>{args_xml}\r\n\
+      <WorkingDirectory>{dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        user = xml_escape(&user),
+        cmd = xml_escape(&cmd.to_string_lossy()),
+        args_xml = args_xml,
+        dir = xml_escape(&dir),
+    );
+    let tmp = std::env::temp_dir().join(format!("hyprcapture-task-{}.xml", std::process::id()));
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        log(&format!("start with Windows: write xml: {e}"));
+        return;
+    }
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    match schtasks(&["/Create", "/TN", STARTUP_TASK, "/XML", &tmp_s, "/F"]) {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => log(&format!("start with Windows: schtasks failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => log(&format!("start with Windows: schtasks error: {e}")),
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
 fn tray_menu(at: (i32, i32)) {
     use menu::{item, line};
@@ -487,7 +567,13 @@ fn main() -> Result<()> {
         RegisterClassW(&wc);
         let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("HyprCaptureHost"), w!("HyprCapture"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None)?;
         win::set_host(h);
-        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let tb = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR.set(tb);
+        // Allow TaskbarCreated and theme broadcasts from Medium-IL Explorer when running with UIAccess.
+        if tb != 0 {
+            let _ = ChangeWindowMessageFilterEx(h, tb, MSGFLT_ALLOW, None);
+        }
+        let _ = ChangeWindowMessageFilterEx(h, WM_SETTINGCHANGE, MSGFLT_ALLOW, None);
     }
     if let Err(e) = output::register_app() {
         log(&format!("notifications: {e:#}"));

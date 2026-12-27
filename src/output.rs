@@ -84,7 +84,7 @@ fn one(doc: &Doc, d: &Deliver, cfg: &Config) -> Result<Done> {
     let mut path = None;
     if d.save || d.path.is_some() {
         let ext = if d.hdr.is_some() && img.hdr.is_some() { "heic".to_string() } else { Path::new(&cfg.filename_template).extension().map_or("png".into(), |e| e.to_string_lossy().to_lowercase()) };
-        let ext = if ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "heic"].contains(&ext.as_str()) { ext } else { "png".into() };
+        let ext = if ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "heic", "pdf"].contains(&ext.as_str()) { ext } else { "png".into() };
         let p = d.path.clone().unwrap_or_else(|| output_path(&cfg.save_dir, &cfg.filename_template, &ext, &d.meta));
         write(&img, &p, d.hdr)?;
         if p.extension().is_some_and(|e| e == "heic") && cfg.hdr_save_sdr {
@@ -108,8 +108,27 @@ pub fn write(img: &Image, p: &Path, hdr: Option<f32>) -> Result<()> {
     }
     match p.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
         Some("heic" | "heif") => crate::heic::save(img, p, hdr.unwrap_or(1.0)),
+        Some("pdf") => {
+            let cfg = Config::load().unwrap_or_default();
+            write_pdf(img, p, cfg.ocr_mode != OcrMode::Off)
+        }
         _ => img.sdr().save(p),
     }
+}
+pub fn write_pdf(img: &Image, p: &Path, with_ocr: bool) -> Result<()> {
+    let page = if with_ocr {
+        let cfg = Config::load().unwrap_or_default();
+        match crate::ocr::recognise(img, &cfg) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                crate::log(&format!("pdf ocr skipped: {e:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    crate::pdf::save(img, p, page.as_ref())
 }
 
 // ---- watermark ----
@@ -283,10 +302,27 @@ fn path_of(i: &IShellItem) -> Option<PathBuf> {
         Some(s.into())
     }
 }
-pub fn ask_save(owner: HWND, name: &str, hdr: bool) -> Option<PathBuf> {
+pub struct SavePick {
+    pub path: PathBuf,
+    pub pdf_ocr: bool,
+}
+impl SavePick {
+    pub fn is_pdf(&self) -> bool {
+        self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    }
+}
+pub fn ask_save(owner: HWND, name: &str, hdr: bool) -> Option<SavePick> {
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
-        let mut t = vec![(w!("PNG"), w!("*.png")), (w!("JPEG"), w!("*.jpg")), (w!("BMP"), w!("*.bmp")), (w!("TIFF"), w!("*.tif"))];
+        let mut t = vec![
+            (w!("PNG"), w!("*.png")),
+            (w!("JPEG"), w!("*.jpg")),
+            (w!("PDF (searchable OCR)"), w!("*.pdf")),
+            (w!("PDF (image only)"), w!("*.pdf")),
+            (w!("BMP"), w!("*.bmp")),
+            (w!("TIFF"), w!("*.tif")),
+        ];
+        let pdf_image_idx = if hdr { 5u32 } else { 4u32 };
         if hdr {
             t.insert(0, (w!("HEIC (HDR)"), w!("*.heic")));
         }
@@ -295,7 +331,25 @@ pub fn ask_save(owner: HWND, name: &str, hdr: bool) -> Option<PathBuf> {
         d.SetDefaultExtension(if hdr { w!("heic") } else { w!("png") }).ok()?;
         d.SetFileName(&HSTRING::from(name)).ok()?;
         d.Show(Some(owner)).ok()?;
-        path_of(&d.GetResult().ok()?)
+        let kind = d.GetFileTypeIndex().unwrap_or(1);
+        let path = path_of(&d.GetResult().ok()?)?;
+        Some(SavePick { path, pdf_ocr: kind != pdf_image_idx })
+    }
+}
+pub fn ask_save_pdf(owner: HWND, name: &str) -> Option<SavePick> {
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+        let t = [
+            COMDLG_FILTERSPEC { pszName: w!("PDF (searchable OCR)"), pszSpec: w!("*.pdf") },
+            COMDLG_FILTERSPEC { pszName: w!("PDF (image only)"), pszSpec: w!("*.pdf") },
+        ];
+        d.SetFileTypes(&t).ok()?;
+        d.SetDefaultExtension(w!("pdf")).ok()?;
+        d.SetFileName(&HSTRING::from(name)).ok()?;
+        d.Show(Some(owner)).ok()?;
+        let kind = d.GetFileTypeIndex().unwrap_or(1);
+        let path = path_of(&d.GetResult().ok()?)?;
+        Some(SavePick { path, pdf_ocr: kind != 2 })
     }
 }
 /// Suggested file name without a folder.
