@@ -367,7 +367,7 @@ pub struct Cache {
     map: RefCell<HashMap<u64, (Arc<Vec<u8>>, ID2D1Bitmap1)>>,
 }
 impl Cache {
-    fn get(&self, key: u64, owner: &Image, make: impl FnOnce() -> Option<ID2D1Bitmap1>) -> Option<ID2D1Bitmap1> {
+    pub fn get(&self, key: u64, owner: &Image, make: impl FnOnce() -> Option<ID2D1Bitmap1>) -> Option<ID2D1Bitmap1> {
         if let Some(b) = self.map.borrow().get(&key) {
             return Some(b.1.clone());
         }

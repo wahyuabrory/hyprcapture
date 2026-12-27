@@ -494,18 +494,22 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     let mut n = 0u64;
     let mut broken = false;
     let mut clicks: Vec<crate::camera::ClickEvent> = vec![];
+    let mut cursor_trail: Vec<crate::camera::CursorSample> = vec![];
     let mut lbtn_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
     'all: while !STOP.load(Ordering::Relaxed) && max.is_none_or(|m| from.elapsed() < m) {
         if cfg.record_track_clicks && !animation(cfg.record_format) {
             let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
-            if down && !lbtn_down {
-                let cp = cursor_pos();
-                if area.has(cp.0, cp.1) {
-                    clicks.push(crate::camera::ClickEvent {
-                        t: from.elapsed().as_secs_f64(),
-                        x: ((cp.0 - area.x) as f32 / area.w.max(1) as f32).clamp(0.0, 1.0),
-                        y: ((cp.1 - area.y) as f32 / area.h.max(1) as f32).clamp(0.0, 1.0),
-                    });
+            let cp = cursor_pos();
+            let now_t = from.elapsed().as_secs_f64();
+            if area.has(cp.0, cp.1) {
+                let nx = ((cp.0 - area.x) as f32 / area.w.max(1) as f32).clamp(0.0, 1.0);
+                let ny = ((cp.1 - area.y) as f32 / area.h.max(1) as f32).clamp(0.0, 1.0);
+                let should_push = cursor_trail.last().is_none_or(|l| now_t - l.t >= 0.015 || (nx - l.x).hypot(ny - l.y) > 0.002 || l.down != down);
+                if should_push {
+                    cursor_trail.push(crate::camera::CursorSample { t: now_t, x: nx, y: ny, down });
+                }
+                if down && !lbtn_down {
+                    clicks.push(crate::camera::ClickEvent { t: now_t, x: nx, y: ny });
                 }
             }
             lbtn_down = down;
@@ -542,6 +546,11 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
         && let Ok(json) = serde_json::to_string(&clicks)
     {
         let _ = std::fs::write(crate::camera::sidecar_clicks(&out), json);
+    }
+    if !cursor_trail.is_empty()
+        && let Ok(json) = serde_json::to_string(&cursor_trail)
+    {
+        let _ = std::fs::write(crate::camera::sidecar_cursor(&out), json);
     }
     if let Some(s) = NOW.lock().unwrap().as_mut() {
         s.phase = "finalizing";

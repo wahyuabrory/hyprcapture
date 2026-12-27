@@ -3,7 +3,7 @@
 //! timed blur/redact/text/arrows/highlights, auto-captions + SRT, synced face/phone camera,
 //! Backdrop + rounded corners, voice enhance + background music, and Drive/YouTube/Custom upload.
 use crate::ann::{Cache, Picture};
-use crate::camera::{CamMeta, ClickEvent, sidecar_clicks, sidecar_meta, sidecar_video};
+use crate::camera::{CamMeta, ClickEvent, CursorSample, sidecar_clicks, sidecar_cursor, sidecar_meta, sidecar_video};
 use crate::capture::{cursor_pos, monitors};
 use crate::config::*;
 use crate::doc::{Backdrop, GRADIENTS};
@@ -358,6 +358,8 @@ struct VidWin {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     clicks: Vec<ClickEvent>,
+    cursor_trail: Vec<CursorSample>,
+    last_share_url: Option<String>,
     waveform: Vec<f32>,
     ui: Ui,
     cache: Cache,
@@ -482,7 +484,8 @@ fn show(clip: Clip) {
 impl VidWin {
     fn new(clip: Clip) -> Self {
         let i = &clip.info;
-        let k = (1280.0 / i.w as f32).min(720.0 / i.h as f32).min(1.0);
+        // Keep native resolution up to 1440p so 2x-3x zoom previews stay razor sharp.
+        let k = (2560.0 / i.w as f32).min(1440.0 / i.h as f32).min(1.0);
         let size = (((i.w as f32 * k) as i32).max(2) & !1, ((i.h as f32 * k) as i32).max(2) & !1);
         let ext = clip.path.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
         let source = FORMATS.iter().find(|f| f.0 == ext).map_or(Format::Mp4, |f| f.1);
@@ -492,14 +495,20 @@ impl VidWin {
         let cam_path = cam_p.is_file().then_some(cam_p);
         let cam_meta: Option<CamMeta> = std::fs::read_to_string(sidecar_meta(&clip.path)).ok().and_then(|s| serde_json::from_str(&s).ok());
         let clicks: Vec<ClickEvent> = std::fs::read_to_string(sidecar_clicks(&clip.path)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let cursor_trail: Vec<CursorSample> = std::fs::read_to_string(sidecar_cursor(&clip.path)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
-        let edit = Edit::initial(i.length, source, cam_path, cam_meta);
+        let mut edit = Edit::initial(i.length, source, cam_path, cam_meta);
+        if !cursor_trail.is_empty() {
+            edit.cursor_smooth = true;
+        }
         Self {
             initial: edit.clone(),
             edit,
             undo: vec![],
             redo: vec![],
             clicks,
+            cursor_trail,
+            last_share_url: None,
             waveform: vec![],
             size,
             clip,
@@ -661,7 +670,7 @@ impl VidWin {
         let out = (1..).map(|n| dir.join(if n == 1 { format!("{stem}-edit.{ext}") } else { format!("{stem}-edit-{n}.{ext}") })).find(|p| !p.exists()).unwrap();
         let part = Arc::new(AtomicU32::new(0));
         self.busy = Some((tr("Exporting"), part.clone()));
-        let (clip, edit, me, ui) = (self.clip.clone(), self.edit.clone(), self.me, Remote::new());
+        let (clip, edit, clicks, cursor_trail, me, ui) = (self.clip.clone(), self.edit.clone(), self.clicks.clone(), self.cursor_trail.clone(), self.me, Remote::new());
         std::thread::spawn(move || {
             let r = export_video(
                 &clip.exe,
@@ -672,6 +681,8 @@ impl VidWin {
                 clip.info.sound,
                 clip.info.alpha,
                 &edit,
+                &clicks,
+                &cursor_trail,
                 &out,
                 &|p| part.store((p * 1000.0) as u32, Ordering::Relaxed),
             );
@@ -720,6 +731,7 @@ impl VidWin {
                         v.busy = None;
                         match r {
                             Ok(UploadOutcome::Url(u)) => {
+                                v.last_share_url = Some(u.clone());
                                 v.say(format!("{} {u}", tr("Link copied:")));
                                 output::toast(&tr("Uploaded"), &u, None);
                             }
@@ -973,10 +985,10 @@ impl VidWin {
         }
         let t = self.theme;
         let (pw, ph) = match self.panel {
-            Panel::Share => (276.0, 180.0),
+            Panel::Share => (304.0, if self.last_share_url.is_some() { 268.0 } else { 226.0 }),
             Panel::Crop => (260.0, 152.0),
             Panel::Blur => (270.0, 166.0),
-            Panel::Zoom => (284.0, 212.0),
+            Panel::Zoom => (304.0, if self.cursor_trail.is_empty() { 294.0 } else { 378.0 }),
             Panel::Annotate => (304.0, 310.0),
             Panel::Camera => (294.0, 286.0),
             Panel::Backdrop => (306.0, 368.0),
@@ -995,26 +1007,59 @@ impl VidWin {
         match self.panel {
             Panel::Share => {
                 let signed = crate::upload::google_signed_in();
-                if ui.row(c, RectF::new(x, y, w, 30.0), &t, Some("north_east"), &tr("Upload to Google Drive"), if signed { "1-click" } else { "Web" }, false, self.busy.is_none()) {
-                    self.panel = Panel::None;
-                    self.export(false, Some(ShareTarget::Drive));
+                // Two primary Recordly-style Publish cards: Share link vs Save to device
+                let cw = (w - 8.0) / 2.0;
+                let c1 = RectF::new(x, y, cw, 54.0);
+                let c2 = RectF::new(x + cw + 8.0, y, cw, 54.0);
+                for (i, (cr, icon, title, sub)) in [
+                    (c1, "north_east", "Google Drive", if signed { "1-click link" } else { "Web upload" }),
+                    (c2, "save", "Save to device", "Local -edit file"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (hot, _, click) = ui.behave(id(("pubcard", i)), cr, self.busy.is_none());
+                    c.rrect(cr, 8.0, if hot { t.selected } else { t.hover });
+                    c.frame(cr.inset(0.5), 7.5, 1.0, t.border);
+                    c.icon(icon, RectF::new(cr.cx() - 8.0, cr.y + 8.0, 16.0, 16.0), 16.0, 0.0, t.ink);
+                    c.text(&tr(title), RectF::new(cr.x + 6.0, cr.y + 26.0, cr.w - 12.0, 14.0), &Font { family: UI_FONT.into(), size: 12.0, weight: 500, italic: false }, t.ink, Align::Center);
+                    c.text(&tr(sub), RectF::new(cr.x + 6.0, cr.y + 39.0, cr.w - 12.0, 12.0), &ui_font(10.5), t.muted, Align::Center);
+                    if click {
+                        self.panel = Panel::None;
+                        if i == 0 {
+                            self.export(false, Some(ShareTarget::Drive));
+                        } else {
+                            self.export(false, None);
+                        }
+                    }
                 }
-                y += 32.0;
-                if ui.row(c, RectF::new(x, y, w, 30.0), &t, Some("play"), &tr("Upload to YouTube"), if signed { "1-click" } else { "Studio" }, false, self.busy.is_none()) {
+                y += 62.0;
+                if ui.row(c, RectF::new(x, y, w, 28.0), &t, Some("play"), &tr("Upload to YouTube"), if signed { "1-click" } else { "Studio" }, false, self.busy.is_none()) {
                     self.panel = Panel::None;
                     self.export(false, Some(ShareTarget::YouTube));
                 }
-                y += 32.0;
-                if ui.row(c, RectF::new(x, y, w, 30.0), &t, Some("north_east"), &tr("Upload to S3 / R2 / B2"), "SigV4", false, self.busy.is_none()) {
+                y += 30.0;
+                if ui.row(c, RectF::new(x, y, w, 28.0), &t, Some("north_east"), &tr("Upload to S3 / R2 / B2"), "SigV4", false, self.busy.is_none()) {
                     self.panel = Panel::None;
                     self.export(false, Some(ShareTarget::S3));
                 }
-                y += 32.0;
-                if ui.row(c, RectF::new(x, y, w, 30.0), &t, Some("tune"), &tr("Custom upload command"), "", false, self.busy.is_none()) {
+                y += 30.0;
+                if ui.row(c, RectF::new(x, y, w, 28.0), &t, Some("tune"), &tr("Custom upload command"), "", false, self.busy.is_none()) {
                     self.panel = Panel::None;
                     self.export(false, Some(ShareTarget::Custom));
                 }
-                y += 36.0;
+                y += 34.0;
+                if let Some(url) = self.last_share_url.clone() {
+                    let ur = RectF::new(x, y, w - 34.0, 28.0);
+                    c.rrect(ur, 6.0, t.hover);
+                    c.frame(ur.inset(0.5), 5.5, 1.0, t.border);
+                    c.text(&url, ur.inset(8.0), &ui_font(11.5), t.muted, Align::Left);
+                    if ui.tool(c, RectF::new(x + w - 30.0, y - 2.0, 30.0, 30.0), &t, "content_copy", 0.0, false, true, &tr("Copy link")) {
+                        let _ = crate::clip::set_text(&url);
+                        self.say(tr("Link copied"));
+                    }
+                    y += 36.0;
+                }
                 if ui.button(c, RectF::new(x, y, w, 28.0), &t, &tr("Upload & OAuth Settings"), false, true) {
                     self.panel = Panel::None;
                     crate::settings::open();
@@ -1083,19 +1128,43 @@ impl VidWin {
                     self.say(format!("{n} {}", tr("zooms created from clicks")));
                 }
                 y += 38.0;
+                // Spring motion preset (Recordly-style Smooth / Snappy / Cinematic)
+                let bw3 = (w - 8.0) / 3.0;
+                for (i, st) in ZoomStyle::ALL.into_iter().enumerate() {
+                    if ui.button(c, RectF::new(x + i as f32 * (bw3 + 4.0), y, bw3, 26.0), &t, &tr(st.label()), self.edit.zoom_style == st, true) {
+                        self.edit.zoom_style = st;
+                    }
+                }
+                y += 32.0;
+                ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Motion blur"), &mut self.edit.motion_blur, 0.0, 1.0, 0.05);
+                y += 28.0;
+                if !self.clicks.is_empty() {
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Click ripple effect"), &mut self.edit.show_clicks);
+                    y += 28.0;
+                }
+                if !self.cursor_trail.is_empty() {
+                    c.fill(RectF::new(x, y, w, 1.0), t.border);
+                    y += 6.0;
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Smooth vector cursor"), &mut self.edit.cursor_smooth);
+                    y += 26.0;
+                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Cursor size"), &mut self.edit.cursor_scale, 0.8, 2.5, 0.05);
+                    y += 28.0;
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Cursor velocity sway"), &mut self.edit.cursor_sway);
+                    y += 28.0;
+                }
                 if let Some(idx) = self.sel_zoom
                     && let Some(z) = self.edit.zooms.get_mut(idx)
                 {
                     let mut sc = z.scale;
-                    ui.slider(c, RectF::new(x, y, w, 28.0), &t, &tr("Scale"), &mut sc, 1.2, 3.0, 0.05);
+                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Scale"), &mut sc, 1.2, 3.0, 0.05);
                     z.scale = sc;
-                    y += 32.0;
+                    y += 28.0;
                     let mut dur = (z.to - z.from) as f32;
-                    ui.slider(c, RectF::new(x, y, w, 28.0), &t, &tr("Duration (s)"), &mut dur, 0.5, 10.0, 0.1);
+                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Duration (s)"), &mut dur, 0.8, 12.0, 0.1);
                     z.to = (z.from + dur as f64).min(self.clip.info.length);
-                    y += 34.0;
+                    y += 30.0;
                     c.text(&tr("Click on the video to set zoom focus"), RectF::new(x, y, w, 18.0), &ui_font(12.0), t.muted, Align::Left);
-                    y += 24.0;
+                    y += 22.0;
                     if ui.button(c, RectF::new(x, y, w, 28.0), &t, &tr("Delete selected zoom"), false, true) {
                         self.snapshot();
                         self.edit.zooms.remove(idx);
@@ -1383,9 +1452,9 @@ impl VidWin {
 
     fn add_zoom_at_playhead(&mut self) {
         self.snapshot();
-        let from = self.pos.clamp(self.edit.from, (self.edit.to - 0.5).max(self.edit.from));
-        let to = (from + 2.4).min(self.edit.to);
-        self.edit.zooms.push(ZoomKey { from, to, cx: 0.5, cy: 0.5, scale: 1.8 });
+        let from = self.pos.clamp(self.edit.from, (self.edit.to - 0.8).max(self.edit.from));
+        let to = (from + 2.8).min(self.edit.to);
+        self.edit.zooms.push(ZoomKey { from, to, cx: 0.5, cy: 0.5, scale: 1.75 });
         self.sel_zoom = Some(self.edit.zooms.len() - 1);
     }
 
@@ -1465,7 +1534,7 @@ impl VidWin {
             let r_minus = RectF::new(zx, ty, 26.0, 28.0);
             let r_plus = RectF::new(zx + 72.0, ty, 26.0, 28.0);
             ui.cover(RectF::new(zx, ty, 98.0, 28.0));
-            if ui.tool(c, r_minus, &t, "remove", 0.0, false, self.tl_zoom > 1.01, &tr("Zoom out timeline")) {
+            if ui.tool(c, r_minus, &t, "horizontal_rule", 0.0, false, self.tl_zoom > 1.01, &tr("Zoom out timeline")) {
                 self.zoom_timeline(0.7, self.track.cx());
             }
             c.text(&format!("{:.0}%", self.tl_zoom * 100.0), RectF::new(zx + 26.0, ty, 46.0, 28.0), &ui_font(11.0), t.muted, Align::Center);
@@ -1557,22 +1626,26 @@ impl VidWin {
             }
         }
 
-        // Row 4: Zoom keyframes, Overlays & Captions strip (22px)
-        let fx_r = RectF::new(track_dip.x, wf_r.b() + 4.0, track_dip.w, 20.0);
-        c.rrect(fx_r, 4.0, alpha(t.hover, 0.5));
+        // Row 4: Labeled Zoom pills + Overlays & Captions strip (22px)
+        let fx_r = RectF::new(track_dip.x, wf_r.b() + 4.0, track_dip.w, 22.0);
+        c.rrect(fx_r, 5.0, alpha(t.hover, 0.55));
         for (i, z) in self.edit.zooms.iter().enumerate() {
             let za = self.time_to_x(z.from, fx_r).max(fx_r.x);
             let zb = self.time_to_x(z.to, fx_r).min(fx_r.r());
-            if zb > za + 2.0 {
-                let zr = RectF::new(za, fx_r.y + 2.0, zb - za, 7.0);
-                c.rrect(zr, 3.0, if self.sel_zoom == Some(i) { t.accent } else { alpha(t.accent, 0.65) });
+            if zb > za + 4.0 {
+                let zr = RectF::new(za, fx_r.y + 2.0, zb - za, 16.0);
+                let col = if self.sel_zoom == Some(i) { rgb(0x3b82f6) } else { alpha(rgb(0x3b82f6), 0.72) };
+                c.rrect(zr, 4.0, col);
+                if zr.w > 34.0 {
+                    c.text(&format!("{:.1}x", z.scale), zr, &Font { family: UI_FONT.into(), size: 10.0, weight: 600, italic: false }, rgb(0xffffff), Align::Center);
+                }
             }
         }
         for (i, ov) in self.edit.overlays.iter().enumerate() {
             let (oa, ob) = if ov.whole { (fx_r.x, fx_r.r()) } else { (self.time_to_x(ov.from, fx_r).max(fx_r.x), self.time_to_x(ov.to, fx_r).min(fx_r.r())) };
             if ob > oa + 2.0 {
-                let or = RectF::new(oa, fx_r.y + 11.0, ob - oa, 6.0);
-                c.rrect(or, 2.5, if self.sel_overlay == Some(i) { rgb(0xf97316) } else { alpha(rgb(0xf97316), 0.6) });
+                let or = RectF::new(oa, fx_r.b() - 5.0, ob - oa, 3.0);
+                c.rrect(or, 1.5, if self.sel_overlay == Some(i) { rgb(0xf97316) } else { alpha(rgb(0xf97316), 0.7) });
             }
         }
         for cap in &self.edit.captions {
@@ -1636,7 +1709,7 @@ impl VidWin {
             checker(c, r, 12.0 * s);
         }
         if let Some(f) = &self.frame {
-            compose_frame(c, r, f, self.cam_frame.as_ref(), self.pos, &self.edit, &self.cache);
+            compose_frame(c, r, f, self.cam_frame.as_ref(), &self.clicks, &self.cursor_trail, self.pos, &self.edit, &self.cache);
         }
 
         // Interactive tool guides directly on the preview

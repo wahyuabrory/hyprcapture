@@ -1,13 +1,12 @@
 //! Advanced video editor model, waveform & silence detection, SRT/auto-captioning,
 //! unified Direct2D GPU frame compositor, and low-resource hardware-accelerated export.
 use crate::ann::Cache;
-use crate::camera::{CamMeta, ClickEvent};
+use crate::camera::{CamMeta, ClickEvent, CursorSample};
 use crate::config::{CameraShape, Codec, Config, Format};
 use crate::doc::Backdrop;
 use crate::gfx::*;
 use crate::img::{Image, Rect};
 use crate::record;
-use crate::ui::ease;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -120,6 +119,26 @@ pub struct Segment {
     pub cam: CamLayout,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZoomStyle {
+    Smooth,
+    Snappy,
+    Cinematic,
+}
+impl ZoomStyle {
+    pub const ALL: [Self; 3] = [Self::Smooth, Self::Snappy, Self::Cinematic];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "Smooth",
+            Self::Snappy => "Snappy",
+            Self::Cinematic => "Cinematic",
+        }
+    }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct ZoomKey {
     pub from: f64,
@@ -174,6 +193,12 @@ pub struct Edit {
     pub to: f64,
     pub segments: Vec<Segment>,
     pub zooms: Vec<ZoomKey>,
+    pub zoom_style: ZoomStyle,
+    pub motion_blur: f32,
+    pub show_clicks: bool,
+    pub cursor_smooth: bool,
+    pub cursor_scale: f32,
+    pub cursor_sway: bool,
     pub overlays: Vec<Overlay>,
     pub captions: Vec<Caption>,
     pub burn_captions: bool,
@@ -209,6 +234,12 @@ impl Edit {
             to: length,
             segments: vec![Segment { from: 0.0, to: length, speed: 1.0, cut: false, cam: CamLayout::Bubble }],
             zooms: vec![],
+            zoom_style: ZoomStyle::Smooth,
+            motion_blur: 0.45,
+            show_clicks: true,
+            cursor_smooth: false,
+            cursor_scale: 1.45,
+            cursor_sway: true,
             overlays: vec![],
             captions: vec![],
             burn_captions: true,
@@ -394,39 +425,27 @@ impl Edit {
         }
         self.zooms.clear();
         for (a, b, cx, cy, _) in clusters {
-            let from = (a - 0.35).max(self.from);
-            let to = (b + 1.65).min(total_len).min(self.to);
-            if to - from >= 0.6 {
-                self.zooms.push(ZoomKey { from, to, cx: cx.clamp(0.1, 0.9), cy: cy.clamp(0.1, 0.9), scale: 1.85 });
+            let from = (a - 0.45).max(self.from);
+            let to = (b + 1.85).min(total_len).min(self.to);
+            if to - from >= 0.7 {
+                self.zooms.push(ZoomKey { from, to, cx: cx.clamp(0.08, 0.92), cy: cy.clamp(0.08, 0.92), scale: 1.75 });
             }
         }
         self.zooms.len()
     }
 
-    /// Smooth cubic-eased zoom `(scale, cx, cy)` at source time `t`.
+    /// Recordly-style smooth camera state `(scale, cx, cy)` at source time `t`
+    /// using damped harmonic oscillator spring dynamics, asymmetric zoom-in/out easing,
+    /// and smooth connected pans between nearby zoom blocks.
     pub fn zoom_at(&self, t: f64) -> (f32, f32, f32) {
-        let mut best = (1.0f32, 0.5f32, 0.5f32);
-        for z in &self.zooms {
-            if t < z.from || t > z.to {
-                continue;
-            }
-            let ramp = ((z.to - z.from) * 0.32).clamp(0.12, 0.42);
-            let k_in = ease(((t - z.from) / ramp) as f32);
-            let k_out = ease(((z.to - t) / ramp) as f32);
-            let k = k_in.min(k_out);
-            let s = 1.0 + (z.scale - 1.0) * k;
-            if s > best.0 {
-                best = (s, z.cx, z.cy);
-            }
-        }
-        best
+        camera_state_at(&self.zooms, self.zoom_style, t)
     }
 
-    pub fn active_caption(&self, t: f64) -> Option<&str> {
+    pub fn active_caption_item(&self, t: f64) -> Option<&Caption> {
         if !self.burn_captions {
             return None;
         }
-        self.captions.iter().find(|c| t >= c.from && t <= c.to && !c.text.trim().is_empty()).map(|c| c.text.as_str())
+        self.captions.iter().find(|c| t >= c.from && t <= c.to && !c.text.trim().is_empty())
     }
 
     /// Compute final output dimensions (even numbers for H.264/VP9 compatibility).
@@ -761,8 +780,215 @@ pub fn transform_frame(img: &Image, crop: [f32; 4], rotate: u8, flip_h: bool, fl
     cur
 }
 
+/// Recordly-style closed-form damped harmonic oscillator spring step.
+#[derive(Clone, Copy)]
+struct Spring {
+    val: f64,
+    vel: f64,
+}
+impl Spring {
+    fn new(v: f64) -> Self {
+        Self { val: v, vel: 0.0 }
+    }
+    fn step(&mut self, target: f64, dt: f64, stiffness: f64, damping: f64, mass: f64) {
+        let delta = target - self.val;
+        if delta.abs() < 1e-5 && self.vel.abs() < 1e-4 {
+            self.val = target;
+            self.vel = 0.0;
+            return;
+        }
+        let w0 = (stiffness / mass).sqrt();
+        let zeta = damping / (2.0 * (stiffness * mass).sqrt());
+        let v0 = -self.vel;
+        let eval = |t: f64| -> f64 {
+            let env = (-zeta * w0 * t).exp();
+            if zeta < 0.9999 {
+                let wd = w0 * (1.0 - zeta * zeta).sqrt();
+                target - env * (((v0 + zeta * w0 * delta) / wd) * (wd * t).sin() + delta * (wd * t).cos())
+            } else if zeta <= 1.0001 {
+                target - env * (delta + (v0 + w0 * delta) * t)
+            } else {
+                let wd = w0 * (zeta * zeta - 1.0).sqrt();
+                let x = (wd * t).min(80.0);
+                target - (env * ((v0 + zeta * w0 * delta) * x.sinh() + wd * delta * x.cosh())) / wd
+            }
+        };
+        let next = eval(dt);
+        // Overshoot guard for critically/overdamped springs (prevents jelly wobble on moving targets).
+        if zeta >= 0.9999 && ((self.val <= target && next > target) || (self.val >= target && next < target)) {
+            self.val = target;
+            self.vel = 0.0;
+            return;
+        }
+        let eps = 1e-4;
+        self.vel = (eval(dt + eps) - next) / eps;
+        self.val = next;
+    }
+}
+
+fn ease_out_cubic(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
+fn ease_in_out_cubic(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 }
+}
+
+/// Evaluate raw desired zoom target `(scale, cx, cy)` at time `t`, connecting nearby zoom blocks
+/// smoothly so the camera pans across instead of slamming out to 1x between clicks.
+fn raw_zoom_target(sorted: &[&ZoomKey], style: ZoomStyle, t: f64) -> (f64, f64, f64) {
+    if sorted.is_empty() {
+        return (1.0, 0.5, 0.5);
+    }
+    let (in_dur, out_dur, connect_gap): (f64, f64, f64) = match style {
+        ZoomStyle::Snappy => (0.55, 0.50, 0.85),
+        ZoomStyle::Smooth => (0.95, 0.80, 1.25),
+        ZoomStyle::Cinematic => (1.25, 1.05, 1.50),
+    };
+    for (i, z) in sorted.iter().enumerate() {
+        // Check if `t` falls inside a connected pan bridge between previous zoom and this zoom.
+        if i > 0 {
+            let prev = sorted[i - 1];
+            let gap = z.from - prev.to;
+            if gap > 0.0 && gap <= connect_gap && t >= prev.to && t <= z.from {
+                let p = ease_in_out_cubic((t - prev.to) / gap);
+                let s = prev.scale as f64 + (z.scale as f64 - prev.scale as f64) * p;
+                let cx = prev.cx as f64 + (z.cx as f64 - prev.cx as f64) * p;
+                let cy = prev.cy as f64 + (z.cy as f64 - prev.cy as f64) * p;
+                return (s, cx, cy);
+            }
+        }
+        if t >= z.from && t <= z.to {
+            let connected_prev = i > 0 && (z.from - sorted[i - 1].to) <= connect_gap && z.from >= sorted[i - 1].to - 0.05;
+            let connected_next = i + 1 < sorted.len() && (sorted[i + 1].from - z.to) <= connect_gap && sorted[i + 1].from >= z.to - 0.05;
+            let dur = (z.to - z.from).max(0.1);
+            let k_in = if connected_prev {
+                1.0
+            } else {
+                let d = in_dur.min(dur * 0.55);
+                ease_in_out_cubic((t - z.from) / d)
+            };
+            let k_out = if connected_next {
+                1.0
+            } else {
+                let d = out_dur.min(dur * 0.5);
+                ease_out_cubic((z.to - t) / d)
+            };
+            let k = k_in.min(k_out);
+            let s = 1.0 + (z.scale as f64 - 1.0) * k;
+            // Ease focus smoothly from center when entering from 1x, stay locked when panning between zooms.
+            let fk = if connected_prev { 1.0 } else { ease_out_cubic(((t - z.from) / (in_dur * 0.7).min(dur)).clamp(0.0, 1.0)) };
+            let cx = 0.5 + (z.cx as f64 - 0.5) * fk;
+            let cy = 0.5 + (z.cy as f64 - 0.5) * fk;
+            return (s, cx, cy);
+        }
+    }
+    (1.0, 0.5, 0.5)
+}
+
+/// Deterministic spring-filtered camera `(scale, cx, cy)` at time `t`.
+/// Integrates over a 3.0s rolling history window (~2-3 microseconds) so scrub, playback, and export match identically.
+pub fn camera_state_at(zooms: &[ZoomKey], style: ZoomStyle, t: f64) -> (f32, f32, f32) {
+    if zooms.is_empty() {
+        return (1.0, 0.5, 0.5);
+    }
+    let mut sorted: Vec<&ZoomKey> = zooms.iter().collect();
+    sorted.sort_by(|a, b| a.from.total_cmp(&b.from));
+
+    // Spring parameters ported directly from Recordly's getZoomSpringConfig (ζ ≈ 1.05).
+    let (stiffness, damping, mass) = match style {
+        ZoomStyle::Snappy => (180.0, 28.0, 0.85),
+        ZoomStyle::Smooth => (100.0, 21.0, 1.0),
+        ZoomStyle::Cinematic => (85.0, 25.0, 1.6),
+    };
+    let window = 3.2;
+    let start = (t - window).max(0.0);
+    let dt = 1.0 / 120.0;
+    let (s0, x0, y0) = raw_zoom_target(&sorted, style, start);
+    let mut sp_s = Spring::new(s0);
+    let mut sp_x = Spring::new(x0);
+    let mut sp_y = Spring::new(y0);
+    let steps = ((t - start) / dt).ceil().max(0.0) as usize;
+    if steps > 0 {
+        let h = (t - start) / steps as f64;
+        for i in 1..=steps {
+            let ti = start + i as f64 * h;
+            let (ts, tx, ty) = raw_zoom_target(&sorted, style, ti);
+            sp_s.step(ts, h, stiffness, damping, mass);
+            sp_x.step(tx, h, stiffness, damping, mass);
+            sp_y.step(ty, h, stiffness, damping, mass);
+        }
+    }
+    let s = sp_s.val.clamp(1.0, 4.0) as f32;
+    let half = 0.5 / s;
+    let cx = (sp_x.val as f32).clamp(half, 1.0 - half);
+    let cy = (sp_y.val as f32).clamp(half, 1.0 - half);
+    (s, cx, cy)
+}
+
+/// Sample & spring-smooth the recorded cursor trail at `t` -> `(x, y, sway_rad, click_scale)`.
+fn smoothed_cursor_at(trail: &[CursorSample], t: f64, sway_on: bool) -> Option<(f32, f32, f32, f32)> {
+    if trail.is_empty() {
+        return None;
+    }
+    let sample_raw = |at: f64| -> (f64, f64, bool) {
+        let idx = trail.partition_point(|s| s.t <= at);
+        if idx == 0 {
+            let s = trail[0];
+            return (s.x as f64, s.y as f64, s.down);
+        }
+        if idx >= trail.len() {
+            let s = trail[trail.len() - 1];
+            return (s.x as f64, s.y as f64, s.down);
+        }
+        let a = trail[idx - 1];
+        let b = trail[idx];
+        let f = ((at - a.t) / (b.t - a.t).max(1e-5)).clamp(0.0, 1.0);
+        (a.x as f64 + (b.x as f64 - a.x as f64) * f, a.y as f64 + (b.y as f64 - a.y as f64) * f, a.down)
+    };
+    let start = (t - 1.2).max(0.0);
+    let dt = 1.0 / 120.0;
+    let (x0, y0, _) = sample_raw(start);
+    let mut sx = Spring::new(x0);
+    let mut sy = Spring::new(y0);
+    let mut down = false;
+    let steps = ((t - start) / dt).ceil().max(1.0) as usize;
+    let h = ((t - start) / steps as f64).max(1e-4);
+    for i in 1..=steps {
+        let ti = start + i as f64 * h;
+        let (rx, ry, d) = sample_raw(ti);
+        sx.step(rx, h, 340.0, 38.0, 1.0);
+        sy.step(ry, h, 340.0, 38.0, 1.0);
+        down = d;
+    }
+    let sway = if sway_on { (sx.vel * 0.22).clamp(-0.28, 0.28) as f32 } else { 0.0 };
+    let bounce = if down { 0.84 } else { 1.0 };
+    Some((sx.val.clamp(0.0, 1.0) as f32, sy.val.clamp(0.0, 1.0) as f32, sway, bounce))
+}
+
+/// Draw a vector-sharp pointer cursor (never pixelates even at 3x zoom!).
+fn draw_vector_cursor(c: &Canvas, pos: P, size: f32, sway_rad: f32) {
+    // Classic clean macOS/Recordly arrow polygon in unit space (height = 24)
+    let pts: [P; 7] = [(0.0, 0.0), (0.0, 20.5), (5.2, 16.0), (8.6, 23.0), (11.6, 21.6), (8.3, 14.8), (14.6, 14.4)];
+    let k = size / 24.0;
+    let segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
+    let geo = c.geometry((0.0, 0.0), &segs, true);
+    let deg = sway_rad.to_degrees();
+    let m = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0, pos.1);
+    // Subtle drop shadow + crisp white halo + deep ink fill
+    let ms = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0 + 1.2 * k, pos.1 + 2.2 * k);
+    c.with(ms, || c.fill_geo(&geo, alpha(rgb(0x000000), 0.32)));
+    c.with(m, || {
+        c.stroke_geo(&geo, 2.4 * k, 0, false, rgb(0xffffff));
+        c.fill_geo(&geo, rgb(0x111113));
+    });
+}
+
 /// Render a single composited video frame inside `bounds` (works for both live Preview and Export!).
-pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image>, t: f64, edit: &Edit, cache: &Cache) {
+#[allow(clippy::too_many_arguments)]
+pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image>, clicks: &[ClickEvent], cursor_trail: &[CursorSample], t: f64, edit: &Edit, cache: &Cache) {
     let base_t = transform_frame(base, edit.crop, edit.rotate, edit.flip_h, edit.flip_v);
     let base_c = adjust_color(&base_t, edit.brightness, edit.contrast, edit.saturation);
     let cam_layout = edit.segment_at(t).map_or(CamLayout::Bubble, |(_, s)| s.cam);
@@ -810,36 +1036,83 @@ pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image
         }
     }
 
-    // 3. Draw main video frame with smooth cubic-eased zoom + timed overlays
+    // 3. Draw main video frame with Recordly-style spring zoom, high-quality cubic source sub-rect,
+    //    and velocity-scaled temporal motion blur (zero blur when settled, cinema smooth in motion).
     let (z_scale, z_cx, z_cy) = edit.zoom_at(t);
+    let (prev_s, prev_x, prev_y) = if !edit.zooms.is_empty() && edit.motion_blur > 0.05 {
+        edit.zoom_at((t - 0.016).max(0.0))
+    } else {
+        (z_scale, z_cx, z_cy)
+    };
+    let cam_speed = (z_scale - prev_s).abs() * 2.4 + (z_cx - prev_x).hypot(z_cy - prev_y) * 3.5;
+    let blur_samples: usize = if edit.motion_blur > 0.05 && cam_speed > 0.012 { 4 } else { 1 };
+    let shutter = (0.022 * edit.motion_blur as f64).clamp(0.004, 0.032);
+
     let clip_geo = (radius > 0.5).then(|| c.rrect_geometry(vid_rect, radius));
     let draw_video_content = |c: &Canvas| {
         let draw_base = |c: &Canvas| {
-            // Fit base_c inside vid_rect (cover in side-by-side, exact fill normally)
             let k = (vid_rect.w / base_c.w as f32).min(vid_rect.h / base_c.h as f32);
             let (dw, dh) = (base_c.w as f32 * k, base_c.h as f32 * k);
             let dst = RectF::new(vid_rect.cx() - dw * 0.5, vid_rect.cy() - dh * 0.5, dw, dh);
             c.fill(vid_rect, rgb(0x101012));
-            let px = dst.x + dst.w * z_cx;
-            let py = dst.y + dst.h * z_cy;
-            let m = if z_scale > 1.001 {
-                let mut tx = vid_rect.cx() - px * z_scale;
-                let mut ty = vid_rect.cy() - py * z_scale;
-                // Keep zoomed frame tightly clamped inside vid_rect (no black edges).
-                let min_tx = vid_rect.r() - dst.r() * z_scale;
-                let max_tx = vid_rect.x - dst.x * z_scale;
-                let min_ty = vid_rect.b() - dst.b() * z_scale;
-                let max_ty = vid_rect.y - dst.y * z_scale;
-                if min_tx <= max_tx { tx = tx.clamp(min_tx, max_tx); }
-                if min_ty <= max_ty { ty = ty.clamp(min_ty, max_ty); }
-                Matrix3x2::scale(z_scale, z_scale) * Matrix3x2::translation(tx, ty)
-            } else {
-                Matrix3x2::identity()
+
+            // Upload full-resolution bitmap once (Direct2D caches GPU texture across sub-samples).
+            let key = crate::ui::id((std::sync::Arc::as_ptr(&base_c.px) as usize, "vid_hq"));
+            let bmp = cache.get(key, &base_c, || c.gpu.upload(&base_c, c.hdr).ok());
+
+            let draw_sample = |c: &Canvas, s_val: f32, cx: f32, cy: f32, opacity: f32| {
+                let sw = base_c.w as f32 / s_val;
+                let sh = base_c.h as f32 / s_val;
+                let sx = (cx * base_c.w as f32 - sw * 0.5).clamp(0.0, (base_c.w as f32 - sw).max(0.0));
+                let sy = (cy * base_c.h as f32 - sh * 0.5).clamp(0.0, (base_c.h as f32 - sh).max(0.0));
+                if let Some(b) = &bmp {
+                    // Direct source sub-rect sampling with GPU HIGH_QUALITY_CUBIC (razor sharp!)
+                    c.bitmap(b, dst, Some(RectF::new(sx, sy, sw, sh)), opacity, true);
+                } else {
+                    cache.image(c, &base_c, dst, true);
+                }
             };
-            c.with(m, || {
-                cache.image(c, &base_c, dst, true);
-                draw_overlays(c, dst, &base_c, t, &edit.overlays);
-            });
+
+            if blur_samples == 1 {
+                draw_sample(c, z_scale, z_cx, z_cy, 1.0);
+            } else {
+                // Equal-weight temporal accumulation: sample i uses opacity 1/(i+1) -> exact average!
+                for i in 0..blur_samples {
+                    let frac = i as f64 / (blur_samples - 1) as f64;
+                    let ti = (t - shutter * (1.0 - frac)).max(0.0);
+                    let (ss, sx, sy) = if i + 1 == blur_samples { (z_scale, z_cx, z_cy) } else { edit.zoom_at(ti) };
+                    draw_sample(c, ss, sx, sy, 1.0 / (i + 1) as f32);
+                }
+            }
+
+            // Transform overlays and click ripples into the exact same zoomed viewport coordinates.
+            let sw_n = 1.0 / z_scale;
+            let sx_n = (z_cx - sw_n * 0.5).clamp(0.0, (1.0 - sw_n).max(0.0));
+            let sy_n = (z_cy - sw_n * 0.5).clamp(0.0, (1.0 - sw_n).max(0.0));
+            let ov_dst = RectF::new(dst.x - sx_n * dst.w * z_scale, dst.y - sy_n * dst.h * z_scale, dst.w * z_scale, dst.h * z_scale);
+            draw_overlays(c, ov_dst, &base_c, t, &edit.overlays);
+            if edit.show_clicks && !clicks.is_empty() {
+                for cl in clicks {
+                    let dt = t - cl.t;
+                    if (0.0..=0.38).contains(&dt) {
+                        let p = ease_out_cubic(dt / 0.38) as f32;
+                        let px = ov_dst.x + cl.x * ov_dst.w;
+                        let py = ov_dst.y + cl.y * ov_dst.h;
+                        let r = (6.0 + 26.0 * p) * (dst.w / 1280.0).clamp(0.6, 1.8);
+                        let a = (1.0 - p) * 0.8;
+                        c.ring((px, py), r, 2.5, alpha(rgb(0x60a5fa), a));
+                        c.circle((px, py), r * 0.35, alpha(rgb(0x60a5fa), a * 0.25));
+                    }
+                }
+            }
+            if edit.cursor_smooth && !cursor_trail.is_empty()
+                && let Some((cx, cy, sway, bounce)) = smoothed_cursor_at(cursor_trail, t, edit.cursor_sway)
+            {
+                let px = ov_dst.x + cx * ov_dst.w;
+                let py = ov_dst.y + cy * ov_dst.h;
+                let sz = 24.0 * edit.cursor_scale * bounce * (dst.w / 1280.0).clamp(0.65, 2.0);
+                draw_vector_cursor(c, (px, py), sz, sway);
+            }
         };
         if let Some(geo) = &clip_geo {
             c.layer(1.0, Some(geo), || draw_base(c));
@@ -892,19 +1165,34 @@ pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image
         c.frame(cam_rect, cam_rad, bw, alpha(rgb(0xf4f4f5), 0.8));
     }
 
-    // 5. Burned-in subtitles / captions (clean Allo semi-bold bottom bar)
-    if let Some(cap) = edit.active_caption(t) {
+    // 5. Burned-in subtitles / captions (Recordly-style dark pill with active word highlighting)
+    if let Some(cap) = edit.active_caption_item(t) {
         let fs = (bounds.h * 0.036).clamp(13.0, 42.0);
         let font = Font { family: UI_FONT.into(), size: fs, weight: 600, italic: false };
-        let max_w = bounds.w * 0.84;
-        let tw = c.gpu.measure(cap, &font).0.min(max_w);
-        let pad_x = fs * 0.65;
-        let pad_y = fs * 0.35;
-        let box_w = tw + pad_x * 2.0;
-        let box_h = fs * 1.45 + pad_y * 2.0;
-        let r = RectF::new(bounds.cx() - box_w * 0.5, bounds.b() - box_h - bounds.h * 0.05, box_w, box_h);
-        c.rrect(r, 8.0, alpha(rgb(0x101012), 0.78));
-        c.text(cap, r.inset(pad_x * 0.4), &font, rgb(0xf4f4f5), Align::Center);
+        let words: Vec<&str> = cap.text.split_whitespace().collect();
+        if !words.is_empty() {
+            let progress = ((t - cap.from) / (cap.to - cap.from).max(0.05)).clamp(0.0, 1.0);
+            let active_word = ((progress * words.len() as f64) as usize).min(words.len() - 1);
+            let sp_w = c.gpu.measure(" ", &font).0;
+            let widths: Vec<f32> = words.iter().map(|w| c.gpu.measure(w, &font).0).collect();
+            let total_w: f32 = widths.iter().sum::<f32>() + sp_w * words.len().saturating_sub(1) as f32;
+            let pad_x = fs * 0.65;
+            let pad_y = fs * 0.34;
+            let box_w = (total_w + pad_x * 2.0).min(bounds.w * 0.88);
+            let box_h = fs * 1.42 + pad_y * 2.0;
+            let r = RectF::new(bounds.cx() - box_w * 0.5, bounds.b() - box_h - bounds.h * 0.055, box_w, box_h);
+            c.rrect(r, 8.0, alpha(rgb(0x0c0c0e), 0.88));
+            if total_w <= box_w - pad_x * 1.4 {
+                let mut wx = r.cx() - total_w * 0.5;
+                for (i, (w, ww)) in words.iter().zip(widths.iter()).enumerate() {
+                    let ink = if i <= active_word { rgb(0xffffff) } else { alpha(rgb(0xd4d4d8), 0.55) };
+                    c.text(w, RectF::new(wx, r.y, *ww + 2.0, r.h), &font, ink, Align::Left);
+                    wx += *ww + sp_w;
+                }
+            } else {
+                c.text(&cap.text, r.inset(pad_x * 0.4), &font, rgb(0xffffff), Align::Center);
+            }
+        }
     }
 }
 
@@ -1105,6 +1393,8 @@ pub fn export_video(
     has_sound: bool,
     has_alpha: bool,
     edit: &Edit,
+    clicks: &[ClickEvent],
+    cursor_trail: &[CursorSample],
     out: &Path,
     tell: &dyn Fn(f32),
 ) -> Result<()> {
@@ -1211,11 +1501,7 @@ pub fn export_video(
 
         // Synced camera decoder for this segment (only if camera is visible in this segment!)
         let mut cam_dec = if let (Some(cp), true) = (&cam_path, seg.cam != CamLayout::Hidden) {
-            let cvf = format!("setpts=(PTS-STARTPTS)/{:.4},fps={fps:.3},scale=480:-2", seg.speed);
-            // Probe camera scaled size as 480x360 or 360x640 depending on Phone shape
             let (cw, ch) = if edit.cam.meta.shape == CameraShape::Phone && seg.cam == CamLayout::Bubble { (360i32, 640i32) } else { (480i32, 360i32) };
-            let cvf = format!("setpts=(PTS-STARTPTS)/{:.4},fps={fps:.3},scale={cw}:{ch}:force_original_aspect_ratio=increase,crop={cw}:{ch}", seg.speed);
-            let _ = cvf; // use clean crop-scale
             let c = Command::new(exe)
                 .creation_flags(crate::ocr::NO_WINDOW | BELOW_NORMAL)
                 .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.4}", seg.from), "-t", &format!("{:.4}", seg.to - seg.from), "-i"])
@@ -1250,7 +1536,7 @@ pub fn export_video(
             };
             let src_t = seg.from + (i as f64 / fps) * seg.speed;
             let rendered = gpu().render(ow, oh, None, |c| {
-                compose_frame(c, RectF::new(0.0, 0.0, ow as f32, oh as f32), &base, cam_frame, src_t, edit, &cache);
+                compose_frame(c, RectF::new(0.0, 0.0, ow as f32, oh as f32), &base, cam_frame, clicks, cursor_trail, src_t, edit, &cache);
             })?;
             if pipe.write_all(&rendered.px).is_err() {
                 break;

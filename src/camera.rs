@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
@@ -55,6 +54,10 @@ pub fn sidecar_meta(video: &Path) -> PathBuf {
 pub fn sidecar_clicks(video: &Path) -> PathBuf {
     let stem = video.file_stem().unwrap_or_default().to_string_lossy();
     video.with_file_name(format!("{stem}.clicks.json"))
+}
+pub fn sidecar_cursor(video: &Path) -> PathBuf {
+    let stem = video.file_stem().unwrap_or_default().to_string_lossy();
+    video.with_file_name(format!("{stem}.cursor.json"))
 }
 
 /// Enumerate DirectShow video capture devices (webcams, Camo phone camera, NVIDIA Broadcast, etc.).
@@ -335,8 +338,11 @@ pub struct ClickEvent {
     pub y: f32,
 }
 
-/// Helper to read mouse position cleanly without pulling extra imports.
-pub fn screen_cursor() -> POINT {
-    let p = cursor_pos();
-    POINT { x: p.0, y: p.1 }
+/// Cursor motion sample recorded during capture for Recordly-style spring cursor smoothing, sway & bounce.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CursorSample {
+    pub t: f64,
+    pub x: f32,
+    pub y: f32,
+    pub down: bool,
 }
