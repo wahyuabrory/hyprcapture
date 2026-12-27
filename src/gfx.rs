@@ -409,8 +409,27 @@ pub struct Font {
     pub italic: bool,
 }
 pub const UI_FONT: &str = "Allo";
+static ACTIVE_UI_FONT: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_ui_font(family: &str) {
+    let trimmed = family.trim();
+    let val = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UI_FONT) { None } else { Some(trimmed.to_string()) };
+    if let Ok(mut g) = ACTIVE_UI_FONT.write() {
+        *g = val;
+    }
+}
+pub fn current_ui_font() -> String {
+    ACTIVE_UI_FONT
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| UI_FONT.to_string())
+}
 pub fn ui_font(size: f32) -> Font {
-    Font { family: UI_FONT.into(), size, weight: 400, italic: false }
+    Font { family: current_ui_font(), size, weight: 400, italic: false }
+}
+pub fn ui_medium(size: f32) -> Font {
+    Font { weight: 500, ..ui_font(size) }
 }
 pub fn ui_bold(size: f32) -> Font {
     Font { weight: 600, ..ui_font(size) }
@@ -489,6 +508,49 @@ impl<'a> Canvas<'a> {
             f();
             self.dc.PopLayer();
             drop(std::mem::ManuallyDrop::into_inner(p.geometricMask));
+        }
+    }
+    /// Group clipped by a soft-feathered radial alpha mask (like Recordly/Loom circular webcam).
+    pub fn feathered_circle(&self, r: RectF, opacity: f32, feather: f32, f: impl FnOnce()) {
+        unsafe {
+            let inner = (1.0 - feather.clamp(0.02, 0.35)).clamp(0.5, 0.98);
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } },
+                D2D1_GRADIENT_STOP { position: inner, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } },
+                D2D1_GRADIENT_STOP { position: inner + (1.0 - inner) * 0.55, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.42 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+            ];
+            let rt: ID2D1RenderTarget = self.dc.cast().unwrap();
+            let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                let g = self.ellipse_geometry(r);
+                self.layer(opacity, Some(&g), f);
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: v2(r.center()),
+                gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                radiusX: r.w * 0.5,
+                radiusY: r.h * 0.5,
+            };
+            let Ok(radial) = rt.CreateRadialGradientBrush(&props, None, &col) else {
+                let g = self.ellipse_geometry(r);
+                self.layer(opacity, Some(&g), f);
+                return;
+            };
+            let brush: ID2D1Brush = radial.cast().unwrap();
+            let p = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: r.d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(brush)),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&p, None);
+            f();
+            self.dc.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(p.opacityBrush));
         }
     }
     pub fn fill(&self, r: RectF, c: Color) {
@@ -671,12 +733,12 @@ macro_rules! icons {
     };
 }
 icons! {
-    "arrow_selector_tool" "blur_on" "center_focus_strong" "check" "circle" "circle_fill1" "close" "counter_1" "crop_square"
+    "arrow_selector_tool" "blur_on" "center_focus_strong" "check" "circle" "circle_fill1" "close" "cloud_upload" "counter_1" "crop_square"
     "dark_mode" "delete" "edit" "fit_screen" "grid_view" "horizontal_rule" "ink_highlighter" "keyboard_arrow_down" "light_mode"
     "more_horiz" "north_east" "open_in_full" "push_pin" "radio_button_checked" "rectangle" "rectangle_fill1" "redo"
     "restart_alt" "rounded_corner" "save" "screenshot_monitor" "select_all" "select_window" "swap_calls" "swap_vert" "ruler_h" "ruler_v" "add_capture" "remove" "hide_text" "play" "pause" "text_fields"
     "trending_up" "undo" "chat_bubble" "content_cut" "crop" "image" "mood" "ads_click" "ink_eraser" "lens_blur" "zoom_in"
-    "content_copy" "clone" "auto_fix_high" "tune" "folder_open" "mic" "volume_up" "stop" "flip"
+    "content_copy" "clone" "auto_fix_high" "tune" "folder_open" "mic" "videocam" "volume_up" "stop" "flip"
     "rotate_right" "rotate_left" "format_bold" "format_italic" "format_align_left" "format_align_center" "format_align_right"
     "document_scanner" "wallpaper" "add" "print" "gesture" "highlight" "content_paste" "file_open" "flip_to_front" "flip_to_back"
     "star" "aspect_ratio" "search" "note_add" "keyboard"

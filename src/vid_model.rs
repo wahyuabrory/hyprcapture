@@ -1,7 +1,7 @@
 //! Advanced video editor model, waveform & silence detection, SRT/auto-captioning,
 //! unified Direct2D GPU frame compositor, and low-resource hardware-accelerated export.
 use crate::ann::Cache;
-use crate::camera::{CamMeta, ClickEvent, CursorSample};
+use crate::camera::{CamMeta, ClickEvent, CursorKind, CursorSample};
 use crate::config::{CameraShape, Codec, Config, Format};
 use crate::doc::Backdrop;
 use crate::gfx::*;
@@ -32,9 +32,6 @@ impl CamLayout {
             Self::SideBySide => "Side by side",
             Self::Hidden => "Hidden",
         }
-    }
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
     }
 }
 
@@ -134,9 +131,6 @@ impl ZoomStyle {
             Self::Cinematic => "Cinematic",
         }
     }
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
-    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -198,7 +192,10 @@ pub struct Edit {
     pub show_clicks: bool,
     pub cursor_smooth: bool,
     pub cursor_scale: f32,
+    /// Recordly-style zoom compensation exponent (0 = fixed screen size, 0.45 = balanced, 1.0 = scales 1:1 with zoom).
+    pub cursor_zoom_scale: f32,
     pub cursor_sway: bool,
+    pub cursor_idle_hide: bool,
     pub overlays: Vec<Overlay>,
     pub captions: Vec<Caption>,
     pub burn_captions: bool,
@@ -239,7 +236,9 @@ impl Edit {
             show_clicks: true,
             cursor_smooth: false,
             cursor_scale: 1.45,
+            cursor_zoom_scale: 0.45,
             cursor_sway: true,
+            cursor_idle_hide: true,
             overlays: vec![],
             captions: vec![],
             burn_captions: true,
@@ -928,9 +927,65 @@ pub fn camera_state_at(zooms: &[ZoomKey], style: ZoomStyle, t: f64) -> (f32, f32
     (s, cx, cy)
 }
 
-/// Sample & spring-smooth the recorded cursor trail at `t` -> `(x, y, sway_rad, click_scale)`.
-fn smoothed_cursor_at(trail: &[CursorSample], t: f64, sway_on: bool) -> Option<(f32, f32, f32, f32)> {
+/// Recordly-style stable cursor shape lookup: skips transient click-down flips so hand/text cursors never flicker.
+fn find_stable_cursor_kind(trail: &[CursorSample], t: f64) -> CursorKind {
+    let idx = trail.partition_point(|s| s.t <= t);
+    if idx == 0 {
+        return trail.first().map_or(CursorKind::Arrow, |s| s.kind);
+    }
+    let cur = trail[idx - 1];
+    if !cur.down {
+        return cur.kind;
+    }
+    // During an active press, prefer the latest non-pressed cursor shape within the prior 140ms.
+    for s in trail[..idx].iter().rev() {
+        if cur.t - s.t > 0.14 {
+            break;
+        }
+        if !s.down {
+            return s.kind;
+        }
+    }
+    cur.kind
+}
+
+/// Recordly-style idle opacity: fades smoothly to 0 when cursor has been stationary and unclicked for >2.5s.
+fn cursor_idle_opacity(trail: &[CursorSample], t: f64, enabled: bool) -> f32 {
+    if !enabled || trail.len() < 2 {
+        return 1.0;
+    }
+    let idx = trail.partition_point(|s| s.t <= t);
+    if idx == 0 {
+        return 1.0;
+    }
+    let cur = trail[idx - 1];
+    if cur.down {
+        return 1.0;
+    }
+    let mut last_move = trail[0].t;
+    for s in trail[..idx].iter().rev() {
+        if s.down || (s.x - cur.x).hypot(s.y - cur.y) > 0.003 {
+            last_move = s.t;
+            break;
+        }
+    }
+    let idle = t - last_move;
+    const IDLE_DELAY: f64 = 2.5;
+    const FADE_DUR: f64 = 0.35;
+    if idle <= IDLE_DELAY {
+        1.0
+    } else {
+        (1.0 - ((idle - IDLE_DELAY) / FADE_DUR) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Sample & spring-smooth the recorded cursor trail at `t` -> `(x, y, sway_rad, click_scale, kind, opacity)`.
+fn smoothed_cursor_at(trail: &[CursorSample], t: f64, sway_on: bool, idle_hide: bool) -> Option<(f32, f32, f32, f32, CursorKind, f32)> {
     if trail.is_empty() {
+        return None;
+    }
+    let opacity = cursor_idle_opacity(trail, t, idle_hide);
+    if opacity <= 0.01 {
         return None;
     }
     let sample_raw = |at: f64| -> (f64, f64, bool) {
@@ -963,26 +1018,139 @@ fn smoothed_cursor_at(trail: &[CursorSample], t: f64, sway_on: bool) -> Option<(
         sy.step(ry, h, 340.0, 38.0, 1.0);
         down = d;
     }
-    let sway = if sway_on { (sx.vel * 0.22).clamp(-0.28, 0.28) as f32 } else { 0.0 };
-    let bounce = if down { 0.84 } else { 1.0 };
-    Some((sx.val.clamp(0.0, 1.0) as f32, sy.val.clamp(0.0, 1.0) as f32, sway, bounce))
+    let kind = find_stable_cursor_kind(trail, t);
+    let sway_mul = match kind {
+        CursorKind::Arrow => 0.22,
+        CursorKind::Pointer => 0.10,
+        _ => 0.0,
+    };
+    let sway = if sway_on && sway_mul > 0.0 { (sx.vel * sway_mul).clamp(-0.28, 0.28) as f32 } else { 0.0 };
+    let bounce = if down { 0.86 } else { 1.0 };
+    Some((sx.val.clamp(0.0, 1.0) as f32, sy.val.clamp(0.0, 1.0) as f32, sway, bounce, kind, opacity))
 }
 
-/// Draw a vector-sharp pointer cursor (never pixelates even at 3x zoom!).
-fn draw_vector_cursor(c: &Canvas, pos: P, size: f32, sway_rad: f32) {
-    // Classic clean macOS/Recordly arrow polygon in unit space (height = 24)
-    let pts: [P; 7] = [(0.0, 0.0), (0.0, 20.5), (5.2, 16.0), (8.6, 23.0), (11.6, 21.6), (8.3, 14.8), (14.6, 14.4)];
+/// Draw a vector-sharp adaptive cursor matching the live OS cursor shape (never pixelates even at 3x zoom).
+fn draw_vector_cursor(c: &Canvas, pos: P, size: f32, sway_rad: f32, kind: CursorKind, opacity: f32) {
     let k = size / 24.0;
-    let segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
-    let geo = c.geometry((0.0, 0.0), &segs, true);
     let deg = sway_rad.to_degrees();
-    let m = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0, pos.1);
-    // Subtle drop shadow + crisp white halo + deep ink fill
-    let ms = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0 + 1.2 * k, pos.1 + 2.2 * k);
-    c.with(ms, || c.fill_geo(&geo, alpha(rgb(0x000000), 0.32)));
-    c.with(m, || {
-        c.stroke_geo(&geo, 2.4 * k, 0, false, rgb(0xffffff));
-        c.fill_geo(&geo, rgb(0x111113));
+    c.layer(opacity, None, || match kind {
+        CursorKind::Arrow => {
+            let pts: [P; 7] = [(0.0, 0.0), (0.0, 20.5), (5.2, 16.0), (8.6, 23.0), (11.6, 21.6), (8.3, 14.8), (14.6, 14.4)];
+            let segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
+            let geo = c.geometry((0.0, 0.0), &segs, true);
+            let m = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0, pos.1);
+            let ms = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0 + 1.2 * k, pos.1 + 2.2 * k);
+            c.with(ms, || c.fill_geo(&geo, alpha(rgb(0x000000), 0.30)));
+            c.with(m, || {
+                c.stroke_geo(&geo, 2.4 * k, 0, false, rgb(0xffffff));
+                c.fill_geo(&geo, rgb(0x111113));
+            });
+        }
+        CursorKind::Pointer => {
+            // Crisp macOS/Recordly pointing hand (hotspot at index fingertip (0, 0))
+            let pts: [P; 14] = [
+                (0.0, 0.0),
+                (2.2, 0.4),
+                (2.4, 8.2),
+                (5.2, 7.2),
+                (6.4, 8.8),
+                (8.6, 8.0),
+                (10.0, 9.6),
+                (11.6, 9.8),
+                (12.2, 14.8),
+                (10.0, 20.5),
+                (2.2, 20.5),
+                (-3.8, 13.8),
+                (-4.6, 11.4),
+                (-2.0, 10.6),
+            ];
+            let mut segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
+            segs.push(Seg::Line((-1.8 * k, 12.2 * k)));
+            segs.push(Seg::Line((-1.8 * k, 1.4 * k)));
+            let geo = c.geometry((0.0, 0.0), &segs, true);
+            let m = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0, pos.1);
+            let ms = Matrix3x2::rotation(deg) * Matrix3x2::translation(pos.0 + 1.1 * k, pos.1 + 2.0 * k);
+            c.with(ms, || c.fill_geo(&geo, alpha(rgb(0x000000), 0.28)));
+            c.with(m, || {
+                c.stroke_geo(&geo, 2.6 * k, 0, false, rgb(0x111113));
+                c.fill_geo(&geo, rgb(0xffffff));
+            });
+        }
+        CursorKind::Text => {
+            // Crisp serif I-beam (hotspot at center)
+            let h = 9.5 * k;
+            let w = 4.2 * k;
+            let draw_beam = |stroke: f32, col: Color| {
+                c.line((pos.0, pos.1 - h), (pos.0, pos.1 + h), stroke, col);
+                c.line((pos.0 - w, pos.1 - h), (pos.0 + w, pos.1 - h), stroke, col);
+                c.line((pos.0 - w, pos.1 + h), (pos.0 + w, pos.1 + h), stroke, col);
+            };
+            draw_beam(4.2 * k, rgb(0xffffff));
+            draw_beam(1.8 * k, rgb(0x111113));
+        }
+        CursorKind::Crosshair => {
+            let r = 9.5 * k;
+            let g = 2.6 * k;
+            let draw_cross = |stroke: f32, col: Color| {
+                c.line((pos.0 - r, pos.1), (pos.0 - g, pos.1), stroke, col);
+                c.line((pos.0 + g, pos.1), (pos.0 + r, pos.1), stroke, col);
+                c.line((pos.0, pos.1 - r), (pos.0, pos.1 - g), stroke, col);
+                c.line((pos.0, pos.1 + g), (pos.0, pos.1 + r), stroke, col);
+            };
+            draw_cross(4.0 * k, rgb(0xffffff));
+            draw_cross(1.8 * k, rgb(0x111113));
+            c.circle(pos, 1.3 * k, rgb(0x111113));
+        }
+        CursorKind::ResizeEw | CursorKind::ResizeNs | CursorKind::ResizeNwse | CursorKind::ResizeNesw => {
+            let angle = match kind {
+                CursorKind::ResizeEw => 0.0f32,
+                CursorKind::ResizeNs => 90.0,
+                CursorKind::ResizeNwse => 45.0,
+                _ => -45.0,
+            };
+            let pts: [P; 10] = [
+                (-10.5, 0.0),
+                (-5.2, -4.6),
+                (-5.2, -1.7),
+                (5.2, -1.7),
+                (5.2, -4.6),
+                (10.5, 0.0),
+                (5.2, 4.6),
+                (5.2, 1.7),
+                (-5.2, 1.7),
+                (-5.2, 4.6),
+            ];
+            let segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
+            let geo = c.geometry((pts[0].0 * k, pts[0].1 * k), &segs, true);
+            let m = Matrix3x2::rotation(angle) * Matrix3x2::translation(pos.0, pos.1);
+            c.with(m, || {
+                c.stroke_geo(&geo, 2.4 * k, 0, false, rgb(0xffffff));
+                c.fill_geo(&geo, rgb(0x111113));
+            });
+        }
+        CursorKind::Move => {
+            for angle in [0.0f32, 90.0] {
+                let pts: [P; 10] = [
+                    (-10.5, 0.0),
+                    (-5.8, -4.0),
+                    (-5.8, -1.5),
+                    (5.8, -1.5),
+                    (5.8, -4.0),
+                    (10.5, 0.0),
+                    (5.8, 4.0),
+                    (5.8, 1.5),
+                    (-5.8, 1.5),
+                    (-5.8, 4.0),
+                ];
+                let segs: Vec<Seg> = pts[1..].iter().map(|&(x, y)| Seg::Line((x * k, y * k))).collect();
+                let geo = c.geometry((pts[0].0 * k, pts[0].1 * k), &segs, true);
+                let m = Matrix3x2::rotation(angle) * Matrix3x2::translation(pos.0, pos.1);
+                c.with(m, || {
+                    c.stroke_geo(&geo, 2.2 * k, 0, false, rgb(0xffffff));
+                    c.fill_geo(&geo, rgb(0x111113));
+                });
+            }
+        }
     });
 }
 
@@ -1106,12 +1274,14 @@ pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image
                 }
             }
             if edit.cursor_smooth && !cursor_trail.is_empty()
-                && let Some((cx, cy, sway, bounce)) = smoothed_cursor_at(cursor_trail, t, edit.cursor_sway)
+                && let Some((cx, cy, sway, bounce, kind, opacity)) = smoothed_cursor_at(cursor_trail, t, edit.cursor_sway, edit.cursor_idle_hide)
             {
                 let px = ov_dst.x + cx * ov_dst.w;
                 let py = ov_dst.y + cy * ov_dst.h;
-                let sz = 24.0 * edit.cursor_scale * bounce * (dst.w / 1280.0).clamp(0.65, 2.0);
-                draw_vector_cursor(c, (px, py), sz, sway);
+                // Recordly-style zoom compensation: cursor scales smoothly with zoom according to `cursor_zoom_scale`.
+                let zoom_comp = z_scale.max(1.0).powf(edit.cursor_zoom_scale.clamp(0.0, 1.0));
+                let sz = 24.0 * edit.cursor_scale * zoom_comp * bounce * (dst.w / 1280.0).clamp(0.65, 2.0);
+                draw_vector_cursor(c, (px, py), sz, sway, kind, opacity);
             }
         };
         if let Some(geo) = &clip_geo {
@@ -1145,12 +1315,7 @@ pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image
                 CameraShape::Phone => cam_rect.w * 0.16,
             }
         };
-        // Subtle grounding shadow behind floating bubble
-        if side_cam_rect.is_none() {
-            c.rrect(cam_rect.offset(0.0, 4.0).inset(-1.0), cam_rad + 1.0, alpha(rgb(0x000000), 0.28));
-        }
-        let cam_clip = c.rrect_geometry(cam_rect, cam_rad);
-        c.layer(1.0, Some(&cam_clip), || {
+        let draw_cam_pixels = || {
             let k = (cam_rect.w / cam_img.w as f32).max(cam_rect.h / cam_img.h as f32);
             let (dw, dh) = (cam_img.w as f32 * k, cam_img.h as f32 * k);
             let dst = RectF::new(cam_rect.cx() - dw * 0.5, cam_rect.cy() - dh * 0.5, dw, dh);
@@ -1160,15 +1325,25 @@ pub fn compose_frame(c: &Canvas, bounds: RectF, base: &Image, cam: Option<&Image
             } else {
                 c.image(cam_img, dst, 1.0);
             }
-        });
-        let bw = if edit.cam.meta.shape == CameraShape::Phone && side_cam_rect.is_none() { 3.0 } else { 1.5 };
-        c.frame(cam_rect, cam_rad, bw, alpha(rgb(0xf4f4f5), 0.8));
+        };
+        if side_cam_rect.is_none() && edit.cam.meta.shape == CameraShape::Circle && edit.cam.meta.soft_edge {
+            // Soft feathered circular webcam bubble (matching Recordly/Loom reference aesthetic).
+            c.feathered_circle(cam_rect, 1.0, 0.16, draw_cam_pixels);
+        } else {
+            if side_cam_rect.is_none() {
+                c.rrect(cam_rect.offset(0.0, 4.0).inset(-1.0), cam_rad + 1.0, alpha(rgb(0x000000), 0.24));
+            }
+            let cam_clip = c.rrect_geometry(cam_rect, cam_rad);
+            c.layer(1.0, Some(&cam_clip), draw_cam_pixels);
+            let bw = if edit.cam.meta.shape == CameraShape::Phone && side_cam_rect.is_none() { 2.5 } else { 1.2 };
+            c.frame(cam_rect.inset(bw * 0.5), (cam_rad - bw * 0.5).max(1.0), bw, alpha(rgb(0xffffff), 0.28));
+        }
     }
 
     // 5. Burned-in subtitles / captions (Recordly-style dark pill with active word highlighting)
     if let Some(cap) = edit.active_caption_item(t) {
         let fs = (bounds.h * 0.036).clamp(13.0, 42.0);
-        let font = Font { family: UI_FONT.into(), size: fs, weight: 600, italic: false };
+        let font = ui_bold(fs);
         let words: Vec<&str> = cap.text.split_whitespace().collect();
         if !words.is_empty() {
             let progress = ((t - cap.from) / (cap.to - cap.from).max(0.05)).clamp(0.0, 1.0);
@@ -1246,7 +1421,7 @@ fn draw_overlays(c: &Canvas, dst: RectF, base: &Image, t: f64, overlays: &[Overl
                     continue;
                 }
                 let fs = (dst.h * 0.034).clamp(13.0, 38.0);
-                let font = Font { family: UI_FONT.into(), size: fs, weight: 600, italic: false };
+                let font = ui_bold(fs);
                 let tw = c.gpu.measure(text, &font).0;
                 let r = RectF::new(dst.x + ov.rect[0] * dst.w, dst.y + ov.rect[1] * dst.h, tw + fs * 1.1, fs * 1.65);
                 c.rrect(r, 8.0, alpha(rgb(0x141416), 0.84));

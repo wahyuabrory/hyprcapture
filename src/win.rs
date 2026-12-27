@@ -295,11 +295,32 @@ impl Window {
         unsafe {
             let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
             if activate {
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(Some(self.hwnd));
+                self.bring_to_front();
             }
         }
         self.redraw();
+    }
+    /// Reliably bring a window to the foreground (even right after clicking the Windows tray).
+    pub fn bring_to_front(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            if GetForegroundWindow() != self.hwnd {
+                let key = |up| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                            ..Default::default()
+                        },
+                    },
+                };
+                SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            let _ = SetFocus(Some(self.hwnd));
+        }
     }
     pub fn place(&self, r: crate::img::Rect) {
         unsafe {

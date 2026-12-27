@@ -162,6 +162,8 @@ pub fn reload() -> Vec<String> {
         Config::default()
     });
     i18n::set(&cfg.language);
+    ui::set_app_theme(cfg.theme);
+    gfx::set_ui_font(&cfg.ui_font);
     let h = &cfg.hotkeys;
     for (k, c) in [
         (&h.editor, "edit"),

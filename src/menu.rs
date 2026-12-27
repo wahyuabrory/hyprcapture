@@ -35,10 +35,26 @@ struct Menu {
     theme: Theme,
     born: Instant,
     cur: usize,
+    pressed: Option<usize>,
     scale: f32,
     closing: bool,
 }
 impl Menu {
+    fn hit(&self, p: P) -> Option<usize> {
+        let (x, y) = (p.0 / self.scale, p.1 / self.scale);
+        if x < 0.0 {
+            return None;
+        }
+        let mut cy = 5.0;
+        for (i, it) in self.items.iter().enumerate() {
+            let h = height(it);
+            if !it.label.is_empty() && it.on && y >= cy && y < cy + h {
+                return Some(i);
+            }
+            cy += h;
+        }
+        None
+    }
     fn run(&mut self, i: usize, w: &Rc<Window>) {
         if self.closing || !self.items[i].on {
             return;
@@ -65,28 +81,40 @@ fn height(i: &Item) -> f32 {
     if i.label.is_empty() { 9.0 } else { 30.0 }
 }
 impl View for Menu {
-    fn paint(&mut self, c: &Canvas, w: &Rc<Window>) -> bool {
+    fn paint(&mut self, c: &Canvas, _w: &Rc<Window>) -> bool {
         let t = self.theme;
-        let k = ease(self.born.elapsed().as_secs_f32() / 0.12);
-        let (ww, wh) = (w.size.get().0 as f32 / self.scale, w.size.get().1 as f32 / self.scale);
-        let mut pick = None;
+        let k = ease(self.born.elapsed().as_secs_f32() / 0.10);
+        let (ww, wh) = (_w.size.get().0 as f32 / self.scale, _w.size.get().1 as f32 / self.scale);
         let mut ui = std::mem::take(&mut self.ui);
         let a = ui.frame(c, self.scale, |ui, c| {
             c.layer(k, None, || {
-                let r = RectF::new(0.0, (1.0 - k) * 4.0, ww, wh);
+                let r = RectF::new(0.0, 0.0, ww, wh);
                 ui.panel(c, r, &t);
-                let mut y = r.y + 5.0;
+                let mut y = 5.0;
                 for (i, it) in self.items.iter().enumerate() {
                     let h = height(it);
                     if it.label.is_empty() {
                         c.fill(RectF::new(10.0, y + 4.0, ww - 20.0, 1.0), t.border);
                     } else {
-                        let r = RectF::new(5.0, y, ww - 10.0, h - 1.0);
-                        if self.cur == i {
-                            c.rrect(r, 5.0, t.hover);
+                        let rr = RectF::new(5.0, y, ww - 10.0, h - 1.0);
+                        let key = id(("menu_row", i));
+                        let hot = it.on && (rr.has(ui.mouse) || self.cur == i);
+                        let hl = ui.anim(key, hot as u32 as f32, 70.0);
+                        if hl > 0.01 {
+                            c.rrect(rr, 5.0, alpha(t.hover, hl));
                         }
-                        if ui.row(c, r, &t, Some(it.icon), &it.label, &it.hint, false, it.on) {
-                            pick = Some(i);
+                        if self.pressed == Some(i) {
+                            c.rrect(rr, 5.0, t.selected);
+                        }
+                        let a = if it.on { 1.0 } else { 0.35 };
+                        let mut x = rr.x + 10.0;
+                        if !it.icon.is_empty() {
+                            c.icon(it.icon, RectF::new(rr.x + 6.0, rr.y, 20.0, rr.h), 17.0, 0.0, alpha(t.ink, a));
+                            x += 24.0;
+                        }
+                        c.text(&it.label, RectF::new(x, rr.y, rr.r() - x - 8.0, rr.h), &ui_font(13.0), alpha(t.ink, a), Align::Left);
+                        if !it.hint.is_empty() {
+                            c.text(&it.hint, RectF::new(rr.x, rr.y, rr.w - 10.0, rr.h), &ui_font(12.0), alpha(t.muted, a), Align::Right);
                         }
                     }
                     y += h;
@@ -94,14 +122,26 @@ impl View for Menu {
             });
         });
         self.ui = ui;
-        if let Some(i) = pick {
-            self.run(i, w);
-        }
         a || k < 1.0
     }
     fn event(&mut self, ev: Ev, w: &Rc<Window>) {
         self.ui.event(&ev, self.scale);
         match ev {
+            Ev::Move(p) => {
+                self.cur = self.hit(p).unwrap_or(self.items.len());
+            }
+            Ev::Down(Btn::Left) => {
+                // Direct hit-test on mouse down (never lost to fast touchpad taps or first-frame layout).
+                self.pressed = self.hit((self.ui.mouse.0 * self.scale, self.ui.mouse.1 * self.scale));
+            }
+            Ev::Up(Btn::Left) => {
+                let over = self.hit((self.ui.mouse.0 * self.scale, self.ui.mouse.1 * self.scale));
+                let target = self.pressed.take().filter(|&p| over == Some(p)).or(over);
+                if let Some(i) = target {
+                    self.run(i, w);
+                    return;
+                }
+            }
             Ev::Focus(false) | Ev::Key(VK_ESCAPE) if !self.closing => {
                 self.closing = true;
                 w.close();
@@ -109,11 +149,7 @@ impl View for Menu {
             Ev::Key(VK_DOWN) => self.step(1),
             Ev::Key(VK_UP) => self.step(-1),
             Ev::Key(VK_RETURN) if self.cur < self.items.len() => self.run(self.cur, w),
-            Ev::Move(_) => self.cur = usize::MAX,
             _ => {}
-        }
-        if self.cur == usize::MAX {
-            self.cur = self.items.len();
         }
         w.redraw();
     }
@@ -129,7 +165,7 @@ pub fn open(at: (i32, i32), items: Vec<Item>) {
     let x = at.0.min(m.work.r() - w).max(m.work.x);
     let y = if at.1 + h > m.work.b() { at.1 - h } else { at.1 }.max(m.work.y);
     let n = items.len();
-    let v = Menu { items, ui: Ui::default(), theme: Theme::system(), born: Instant::now(), cur: n, scale: m.scale, closing: false };
+    let v = Menu { items, ui: Ui::default(), theme: Theme::system(), born: Instant::now(), cur: n, pressed: None, scale: m.scale, closing: false };
     match Window::open(Options { title: "HyprCapture menu", rect: Rect::new(x, y, w, h), style: WS_POPUP, ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hdr: m.hdr }, Rc::new(RefCell::new(v))) {
         Ok(w) => {
             w.exclude_from_capture();

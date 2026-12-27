@@ -897,7 +897,7 @@ impl VidWin {
             self.export(false, None);
         }
         let sr = place(34.0, &mut x, &mut list);
-        if ui.tool(c, sr, &t, "north_east", 0.0, self.panel == Panel::Share, free, &tr("Share / Upload")) {
+        if ui.tool(c, sr, &t, "cloud_upload", 0.0, self.panel == Panel::Share, free, &tr("Share / Upload")) {
             self.open_panel(Panel::Share, sr.cx());
         }
         if ui.tool(c, place(34.0, &mut x, &mut list), &t, "folder_open", 0.0, false, true, &tr("Show in folder")) {
@@ -934,7 +934,7 @@ impl VidWin {
         gap(&mut x);
 
         let r_cam = place(34.0, &mut x, &mut list);
-        if ui.tool(c, r_cam, &t, "center_focus_strong", 0.0, self.panel == Panel::Camera || self.edit.has_cam(), true, &tr("Face / Phone camera")) {
+        if ui.tool(c, r_cam, &t, "videocam", 0.0, self.panel == Panel::Camera || self.edit.has_cam(), true, &tr("Face / Phone camera")) {
             self.open_panel(Panel::Camera, r_cam.cx());
         }
         let r_bg = place(34.0, &mut x, &mut list);
@@ -988,9 +988,9 @@ impl VidWin {
             Panel::Share => (304.0, if self.last_share_url.is_some() { 268.0 } else { 226.0 }),
             Panel::Crop => (260.0, 152.0),
             Panel::Blur => (270.0, 166.0),
-            Panel::Zoom => (304.0, if self.cursor_trail.is_empty() { 294.0 } else { 378.0 }),
+            Panel::Zoom => (304.0, if self.cursor_trail.is_empty() { 294.0 } else { 434.0 }),
             Panel::Annotate => (304.0, 310.0),
-            Panel::Camera => (294.0, 286.0),
+            Panel::Camera => (294.0, 314.0),
             Panel::Backdrop => (306.0, 368.0),
             Panel::LookAudio => (304.0, 354.0),
             Panel::Output => (278.0, 224.0),
@@ -1022,7 +1022,7 @@ impl VidWin {
                     c.rrect(cr, 8.0, if hot { t.selected } else { t.hover });
                     c.frame(cr.inset(0.5), 7.5, 1.0, t.border);
                     c.icon(icon, RectF::new(cr.cx() - 8.0, cr.y + 8.0, 16.0, 16.0), 16.0, 0.0, t.ink);
-                    c.text(&tr(title), RectF::new(cr.x + 6.0, cr.y + 26.0, cr.w - 12.0, 14.0), &Font { family: UI_FONT.into(), size: 12.0, weight: 500, italic: false }, t.ink, Align::Center);
+                    c.text(&tr(title), RectF::new(cr.x + 6.0, cr.y + 26.0, cr.w - 12.0, 14.0), &ui_medium(12.0), t.ink, Align::Center);
                     c.text(&tr(sub), RectF::new(cr.x + 6.0, cr.y + 39.0, cr.w - 12.0, 12.0), &ui_font(10.5), t.muted, Align::Center);
                     if click {
                         self.panel = Panel::None;
@@ -1145,11 +1145,15 @@ impl VidWin {
                 if !self.cursor_trail.is_empty() {
                     c.fill(RectF::new(x, y, w, 1.0), t.border);
                     y += 6.0;
-                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Smooth vector cursor"), &mut self.edit.cursor_smooth);
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Adaptive vector cursor"), &mut self.edit.cursor_smooth);
                     y += 26.0;
-                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Cursor size"), &mut self.edit.cursor_scale, 0.8, 2.5, 0.05);
+                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Cursor size"), &mut self.edit.cursor_scale, 0.7, 2.5, 0.05);
                     y += 28.0;
-                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Cursor velocity sway"), &mut self.edit.cursor_sway);
+                    ui.slider(c, RectF::new(x, y, w, 26.0), &t, &tr("Zoom scaling"), &mut self.edit.cursor_zoom_scale, 0.0, 1.0, 0.05);
+                    y += 28.0;
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Velocity sway"), &mut self.edit.cursor_sway);
+                    y += 26.0;
+                    ui.toggle(c, RectF::new(x, y, w, 24.0), &t, &tr("Auto-hide when idle"), &mut self.edit.cursor_idle_hide);
                     y += 28.0;
                 }
                 if let Some(idx) = self.sel_zoom
@@ -1287,8 +1291,10 @@ impl VidWin {
                 y += 36.0;
                 ui.slider(c, RectF::new(x, y, w, 28.0), &t, &tr("Size"), &mut self.edit.cam.meta.size, 0.14, 0.50, 0.01);
                 y += 32.0;
-                ui.toggle(c, RectF::new(x, y, w, 28.0), &t, &tr("Mirror horizontally"), &mut self.edit.cam.meta.mirror);
-                y += 34.0;
+                ui.toggle(c, RectF::new(x, y, w, 26.0), &t, &tr("Mirror horizontally"), &mut self.edit.cam.meta.mirror);
+                y += 28.0;
+                ui.toggle(c, RectF::new(x, y, w, 26.0), &t, &tr("Soft feathered edge"), &mut self.edit.cam.meta.soft_edge);
+                y += 32.0;
                 // Per-segment camera layout
                 let cur_seg_idx = self.edit.segment_at(self.pos).map(|(i, _)| i).unwrap_or(0);
                 let cur_lay = self.edit.segments.get(cur_seg_idx).map_or(CamLayout::Bubble, |s| s.cam);

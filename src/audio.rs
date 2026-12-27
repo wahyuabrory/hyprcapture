@@ -138,13 +138,14 @@ pub fn clock() -> u64 {
 pub struct Track {
     pub path: PathBuf,
     /// Peak of the last packets, as f32 bits.
+    #[allow(dead_code)]
     pub level: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 impl Track {
     /// Open the device now; samples before `begin` receives the start time are dropped.
-    pub fn start(input: Input, path: PathBuf) -> Result<(Track, mpsc::Sender<u64>)> {
+    pub fn start(input: Input, path: PathBuf, paused: Arc<AtomicBool>) -> Result<(Track, mpsc::Sender<u64>)> {
         let level = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready) = mpsc::channel();
@@ -163,7 +164,7 @@ impl Track {
                 }
             };
             let Ok(t0) = zero.recv() else { return Ok(()) };
-            write_track(&c, &p, t0, &l, &s)
+            write_track(&c, &p, t0, &l, &s, &paused)
         });
         match ready.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok((Track { path, level, stop, thread: Some(thread) }, begin)),
@@ -179,9 +180,11 @@ impl Track {
         Ok(std::mem::take(&mut self.path))
     }
 }
-fn write_track(c: &IAudioClient, path: &std::path::Path, t0: u64, level: &AtomicU32, stop: &AtomicBool) -> Result<()> {
+fn write_track(c: &IAudioClient, path: &std::path::Path, t0: u64, level: &AtomicU32, stop: &AtomicBool, paused: &AtomicBool) -> Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     let mut n = 0u64;
+    let mut paused_ticks = 0u64;
+    let mut pause_from: Option<u64> = None;
     let fill = |out: &mut BufWriter<std::fs::File>, n: &mut u64, to: u64| -> Result<()> {
         while *n < to {
             let k = (to - *n).min(4800);
@@ -190,17 +193,24 @@ fn write_track(c: &IAudioClient, path: &std::path::Path, t0: u64, level: &Atomic
         }
         Ok(())
     };
-    let at = |t: u64| t.saturating_sub(t0) * RATE as u64 / 10_000_000;
     unsafe {
         let r: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
+            let is_paused = paused.load(Ordering::Relaxed);
+            let now = clock();
+            if is_paused {
+                pause_from.get_or_insert(now);
+            } else if let Some(pf) = pause_from.take() {
+                paused_ticks = paused_ticks.saturating_add(now.saturating_sub(pf));
+            }
+            let at = |t: u64| t.saturating_sub(t0 + paused_ticks) * RATE as u64 / 10_000_000;
             let mut peak = 0f32;
             while r.GetNextPacketSize()? > 0 {
                 let (mut p, mut frames, mut flags, mut when) = (std::ptr::null_mut(), 0, 0, 0u64);
                 r.GetBuffer(&mut p, &mut frames, &mut flags, None, Some(&mut when))?;
-                if when >= t0 || when == 0 {
+                if !is_paused && (when >= t0 || when == 0) {
                     // Loopback sends nothing in silence. Put the gap back.
                     let due = if when == 0 { n } else { at(when) };
                     if due > n + RATE as u64 / 50 {
@@ -219,11 +229,12 @@ fn write_track(c: &IAudioClient, path: &std::path::Path, t0: u64, level: &Atomic
                 r.ReleaseBuffer(frames)?;
             }
             let old = f32::from_bits(level.load(Ordering::Relaxed));
-            level.store(peak.max(old * 0.86).to_bits(), Ordering::Relaxed);
+            level.store((if is_paused { 0.0 } else { peak }).max(old * 0.86).to_bits(), Ordering::Relaxed);
         }
         c.Stop()?;
     }
-    let end = at(clock());
+    let total_paused = paused_ticks + pause_from.map_or(0, |pf| clock().saturating_sub(pf));
+    let end = clock().saturating_sub(t0 + total_paused) * RATE as u64 / 10_000_000;
     fill(&mut out, &mut n, end)?;
     out.flush()?;
     Ok(())

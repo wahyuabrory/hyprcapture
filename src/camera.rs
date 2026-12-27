@@ -26,6 +26,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
+fn default_soft_edge() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CamMeta {
@@ -36,10 +40,13 @@ pub struct CamMeta {
     /// Bubble height as a fraction of the video height (0.12..0.55).
     pub size: f32,
     pub mirror: bool,
+    /// Soft feathered radial edge for circular webcam bubbles (Recordly/Loom style).
+    #[serde(default = "default_soft_edge")]
+    pub soft_edge: bool,
 }
 impl Default for CamMeta {
     fn default() -> Self {
-        Self { shape: CameraShape::Circle, x: 0.12, y: 0.82, size: 0.24, mirror: true }
+        Self { shape: CameraShape::Circle, x: 0.12, y: 0.80, size: 0.24, mirror: true, soft_edge: true }
     }
 }
 
@@ -103,12 +110,38 @@ struct BubbleState {
 }
 thread_local!(static LIVE_BUBBLE: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) });
 
+/// Show or hide the live floating camera bubble during recording without stopping capture.
+pub fn set_bubble_visible(show: bool) {
+    LIVE_BUBBLE.with_borrow(|b| {
+        if let Some(w) = b {
+            unsafe {
+                let _ = ShowWindow(w.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    });
+}
+
 fn bubble_size(shape: CameraShape, base: f32, scale: f32) -> (i32, i32) {
     let b = (base.clamp(110.0, 340.0) * scale).round() as i32;
     match shape {
         CameraShape::Phone => (((b as f32 * 9.0 / 16.0).round() as i32).max(80), b),
         CameraShape::Circle | CameraShape::Rounded => (b, b),
     }
+}
+
+/// Compute the initial floating bubble screen rectangle (used by both camera bubble and recording pill).
+pub fn bubble_initial_rect(area: Rect, cfg: &Config) -> Option<(Rect, f32)> {
+    let mons = monitors();
+    let m = mons.iter().find(|m| m.rect.has(area.x + area.w / 2, area.y + area.h / 2)).or(mons.first())?;
+    let scale = m.scale;
+    let base_px = cfg.record_camera_size.clamp(110, 340) as f32;
+    let (bw, bh) = bubble_size(cfg.record_camera_shape, base_px, scale);
+    let margin_x = (28.0 * scale) as i32;
+    // Leave clean room underneath for the floating recording control pill (~64px).
+    let margin_b = (72.0 * scale) as i32;
+    let bx = (area.x + margin_x).clamp(m.work.x + 12, (m.work.r() - bw - 12).max(m.work.x + 12));
+    let by = (area.b() - bh - margin_b).clamp(m.work.y + 12, (m.work.b() - bh - margin_b).max(m.work.y + 12));
+    Some((Rect::new(bx, by, bw, bh), scale))
 }
 
 impl View for Bubble {
@@ -120,15 +153,9 @@ impl View for Bubble {
         drop(st);
 
         let k = ease(self.born.elapsed().as_secs_f32() / 0.16);
-        let pad = 3.0 * self.scale;
+        let pad = 6.0 * self.scale;
         let r = RectF::new(pad, pad, (ww - 2.0 * pad).max(1.0), (wh - 2.0 * pad).max(1.0));
-        let radius = match shape {
-            CameraShape::Circle => r.w.min(r.h) * 0.5,
-            CameraShape::Rounded => r.w.min(r.h) * 0.2,
-            CameraShape::Phone => r.w * 0.16,
-        };
-        let clip = c.rrect_geometry(r, radius);
-        c.layer(k, Some(&clip), || {
+        let draw_cam = || {
             c.fill(r, rgb(0x141416));
             if let Some(img) = self.frame.lock().unwrap().clone() {
                 let scale_k = (r.w / img.w as f32).max(r.h / img.h as f32);
@@ -141,10 +168,23 @@ impl View for Bubble {
                     c.image(&img, dst, 1.0);
                 }
             }
-        });
-        // Crisp neutral bezel (slightly thicker on Phone frame).
-        let border_w = if shape == CameraShape::Phone { 3.0 * self.scale } else { 1.5 * self.scale };
-        c.frame(r, radius, border_w, alpha(rgb(0xf4f4f5), 0.75 * k));
+        };
+        if shape == CameraShape::Circle {
+            // Soft feathered circular edge matching Recordly/Loom reference aesthetic.
+            c.feathered_circle(r, k, 0.16, draw_cam);
+        } else {
+            let radius = match shape {
+                CameraShape::Rounded => r.w.min(r.h) * 0.22,
+                CameraShape::Phone => r.w * 0.16,
+                CameraShape::Circle => r.w.min(r.h) * 0.5,
+            };
+            // Soft ambient shadow + subtle 1px inner light highlight.
+            c.rrect(r.offset(0.0, 2.0 * self.scale), radius + 1.0, alpha(rgb(0x000000), 0.26 * k));
+            let clip = c.rrect_geometry(r, radius);
+            c.layer(k, Some(&clip), draw_cam);
+            let bw = if shape == CameraShape::Phone { 2.5 * self.scale } else { 1.0 * self.scale };
+            c.frame(r.inset(bw * 0.5), (radius - bw * 0.5).max(1.0), bw, alpha(rgb(0xffffff), 0.28 * k));
+        }
         k < 1.0
     }
     fn event(&mut self, ev: Ev, w: &Rc<Window>) {
@@ -213,21 +253,13 @@ pub struct CamRecorder {
 
 impl CamRecorder {
     /// Start lightweight camera capture (640x480 or 360x640 @ 30fps) + live floating bubble.
-    pub fn start(exe: PathBuf, device: String, area: Rect, out_video: &Path, cfg: &Config, ui: Remote) -> Result<Self> {
+    pub fn start(exe: PathBuf, device: String, area: Rect, out_video: &Path, cfg: &Config, ui: Remote, paused: Arc<AtomicBool>) -> Result<Self> {
         let cam_path = sidecar_video(out_video);
         let meta_path = sidecar_meta(out_video);
         let shape = cfg.record_camera_shape;
         let mirror = cfg.record_camera_mirror;
-        let base_px = cfg.record_camera_size.clamp(110, 340) as f32;
 
-        let mons = monitors();
-        let m = mons.iter().find(|m| m.rect.has(area.x + area.w / 2, area.y + area.h / 2)).or(mons.first()).context("no monitor")?;
-        let scale = m.scale;
-        let (bw, bh) = bubble_size(shape, base_px, scale);
-        let margin = (24.0 * scale) as i32;
-        let bx = (area.x + margin).clamp(m.work.x + 8, (m.work.r() - bw - 8).max(m.work.x + 8));
-        let by = (area.b() - bh - margin).clamp(m.work.y + 8, (m.work.b() - bh - 8).max(m.work.y + 8));
-        let init_rect = Rect::new(bx, by, bw, bh);
+        let (init_rect, scale) = bubble_initial_rect(area, cfg).context("no monitor")?;
 
         let frame: Arc<Mutex<Option<Image>>> = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(BubbleState { shape, mirror, rect: init_rect }));
@@ -286,6 +318,9 @@ impl CamRecorder {
                     break;
                 }
                 *frame_w.lock().unwrap() = Some(Image::new(cw, ch, buf.clone()));
+                if paused.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if pipe.write_all(&buf).is_err() {
                     break;
                 }
@@ -305,7 +340,7 @@ impl CamRecorder {
         Ok(Self { stop, worker: Some(worker), ui, state, area, meta_path, cam_path })
     }
 
-    pub fn finish(mut self) {
+    pub fn finish(mut self, discard: bool) {
         self.stop.store(true, Ordering::Relaxed);
         self.ui.run(|| {
             if let Some(w) = LIVE_BUBBLE.take() {
@@ -314,15 +349,22 @@ impl CamRecorder {
         });
         if let Some(h) = self.worker.take() {
             if let Ok(Err(e)) = h.join() {
-                crate::log(&format!("camera recording: {e:#}"));
+                if !discard {
+                    crate::log(&format!("camera recording: {e:#}"));
+                }
             }
+        }
+        if discard {
+            let _ = std::fs::remove_file(&self.cam_path);
+            let _ = std::fs::remove_file(&self.meta_path);
+            return;
         }
         if self.cam_path.is_file() {
             let st = self.state.lock().unwrap();
             let cx = ((st.rect.x + st.rect.w / 2 - self.area.x) as f32 / self.area.w.max(1) as f32).clamp(0.05, 0.95);
             let cy = ((st.rect.y + st.rect.h / 2 - self.area.y) as f32 / self.area.h.max(1) as f32).clamp(0.05, 0.95);
             let sz = (st.rect.h as f32 / self.area.h.max(1) as f32).clamp(0.14, 0.48);
-            let meta = CamMeta { shape: st.shape, x: cx, y: cy, size: sz, mirror: st.mirror };
+            let meta = CamMeta { shape: st.shape, x: cx, y: cy, size: sz, mirror: st.mirror, soft_edge: true };
             if let Ok(json) = serde_json::to_string_pretty(&meta) {
                 let _ = std::fs::write(&self.meta_path, json);
             }
@@ -338,11 +380,29 @@ pub struct ClickEvent {
     pub y: f32,
 }
 
-/// Cursor motion sample recorded during capture for Recordly-style spring cursor smoothing, sway & bounce.
+/// Adaptive OS cursor shape captured during screen recording (Recordly-style).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    Pointer,
+    Text,
+    Crosshair,
+    ResizeEw,
+    ResizeNs,
+    ResizeNwse,
+    ResizeNesw,
+    Move,
+}
+
+/// Cursor motion sample recorded during capture for Recordly-style spring cursor smoothing, shape adaptation, sway & bounce.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct CursorSample {
     pub t: f64,
     pub x: f32,
     pub y: f32,
     pub down: bool,
+    #[serde(default)]
+    pub kind: CursorKind,
 }

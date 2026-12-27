@@ -204,7 +204,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(img: Image, cfg: &crate::config::Config) -> Self {
         let prefs = Prefs::load();
-        let dark = prefs.dark.unwrap_or_else(system_dark);
+        let dark = app_dark();
         Self {
             doc: Doc::new(img),
             undo: vec![],
@@ -2195,6 +2195,13 @@ impl Editor {
             let r = RectF::new(p.r() - 78.0 + i as f32 * 36.0, y + 6.0, 34.0, 34.0);
             if ui.icon(c, r, &t, n, 0.0, t.dark == dark, true, &tr(if dark { "Dark" } else { "Light" })) {
                 self.prefs.dark = Some(dark);
+                let next = if dark { crate::config::AppTheme::Dark } else { crate::config::AppTheme::Light };
+                set_app_theme(next);
+                if let Ok(mut cfg) = crate::config::Config::read() {
+                    let before = cfg.clone();
+                    cfg.theme = next;
+                    let _ = cfg.store(&before);
+                }
                 self.theme = if self.in_place { Theme::new(dark, t.accent) } else { window_colors(dark) };
             }
         }
@@ -2359,12 +2366,11 @@ impl Drop for Editor {
 pub fn readout() -> Font {
     Font { weight: 500, ..ui_font(12.5) }
 }
-/// The theme of editor windows: light, until the user selects the other one in an editor.
+/// Consistent app-wide theme for editor and video windows.
 pub fn window_theme() -> Theme {
-    window_colors(Prefs::load().dark.unwrap_or(false))
+    window_colors(app_dark())
 }
 fn window_colors(dark: bool) -> Theme {
     let t = Theme::new(dark, system_accent());
-    // A lighter grey than the panels on the screen, so the bar does not look like a hole.
-    if dark { Theme { surface: rgb(0x1f1f21), border: rgb(0x3a3a3d), ..t } } else { t }
+    if dark { Theme { surface: rgb(0x161618), border: rgb(0x2c2c32), ..t } } else { t }
 }

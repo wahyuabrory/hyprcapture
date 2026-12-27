@@ -40,6 +40,7 @@ choice!(OcrOutput { Text = "text", Json = "json" } default Text);
 choice!(Corner { TopLeft = "top_left", TopRight = "top_right", BottomLeft = "bottom_left", BottomRight = "bottom_right" } default BottomRight);
 choice!(CameraShape { Circle = "circle", Rounded = "rounded", Phone = "phone" } default Circle);
 choice!(YoutubePrivacy { Unlisted = "unlisted", Private = "private", Public = "public" } default Unlisted);
+choice!(AppTheme { System = "system", Light = "light", Dark = "dark" } default System);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -85,6 +86,8 @@ pub struct Config {
     pub window_only: bool,
     pub include_cursor: bool,
     pub language: String,
+    pub theme: AppTheme,
+    pub ui_font: String,
     pub remember_settings: bool,
     pub confirm_before_capture: bool,
     pub fusion_mode: bool,
@@ -193,6 +196,8 @@ impl Default for Config {
             window_only: false,
             include_cursor: false,
             language: "auto".into(),
+            theme: AppTheme::System,
+            ui_font: crate::gfx::UI_FONT.into(),
             remember_settings: false,
             confirm_before_capture: false,
             fusion_mode: true,

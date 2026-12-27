@@ -16,10 +16,10 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Target {
@@ -41,20 +41,61 @@ struct Now {
     output: PathBuf,
     started: String,
     from: Instant,
+    /// Accumulated active (non-paused) elapsed time before the latest resume/pause.
+    active_base: Duration,
     /// Fixed after the last frame.
     length: Option<Duration>,
     mode: Mode,
     format: Format,
-    levels: Vec<Arc<AtomicU32>>,
+    has_cam: bool,
+}
+impl Now {
+    fn elapsed(&self) -> Duration {
+        if let Some(l) = self.length {
+            return l;
+        }
+        if PAUSED.load(Ordering::Relaxed) {
+            self.active_base
+        } else {
+            self.active_base + self.from.elapsed()
+        }
+    }
 }
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static DISCARD: AtomicBool = AtomicBool::new(false);
+static CAM_SHOWN: AtomicBool = AtomicBool::new(true);
 
 pub fn active() -> bool {
     NOW.lock().unwrap().as_ref().is_some_and(|n| n.phase == "recording")
 }
 pub fn stop() {
     STOP.store(true, Ordering::Relaxed);
+}
+pub fn discard() {
+    DISCARD.store(true, Ordering::Relaxed);
+    STOP.store(true, Ordering::Relaxed);
+}
+pub fn toggle_pause() {
+    let mut guard = NOW.lock().unwrap();
+    let Some(n) = guard.as_mut() else { return };
+    if n.phase != "recording" {
+        return;
+    }
+    let was = PAUSED.load(Ordering::Relaxed);
+    if !was {
+        n.active_base += n.from.elapsed();
+        PAUSED.store(true, Ordering::Relaxed);
+    } else {
+        n.from = Instant::now();
+        PAUSED.store(false, Ordering::Relaxed);
+    }
+}
+pub fn toggle_cam_bubble() {
+    let next = !CAM_SHOWN.load(Ordering::Relaxed);
+    CAM_SHOWN.store(next, Ordering::Relaxed);
+    crate::camera::set_bubble_visible(next);
 }
 /// Used before the program ends. It limits the wait to 20 s.
 pub fn stop_and_wait() {
@@ -68,13 +109,70 @@ pub fn state() -> String {
     let n = NOW.lock().unwrap().clone();
     let v = match n {
         Some(n) => {
-            let t = n.length.unwrap_or_else(|| n.from.elapsed());
-            serde_json::json!({ "version": 1, "active": n.phase == "recording", "phase": n.phase, "backend": n.backend, "output": n.output.to_string_lossy(),
+            let t = n.elapsed();
+            serde_json::json!({ "version": 1, "active": n.phase == "recording", "paused": PAUSED.load(Ordering::Relaxed), "phase": n.phase, "backend": n.backend, "output": n.output.to_string_lossy(),
                 "elapsed": t.as_millis() as f64 / 1000.0, "elapsedMs": t.as_millis() as u64, "startedAt": n.started, "mode": n.mode.key(), "format": n.format.key() })
         }
-        None => serde_json::json!({ "version": 1, "active": false, "phase": "inactive", "backend": "", "output": "", "elapsed": 0, "elapsedMs": 0, "startedAt": "", "mode": "", "format": "" }),
+        None => serde_json::json!({ "version": 1, "active": false, "paused": false, "phase": "inactive", "backend": "", "output": "", "elapsed": 0, "elapsedMs": 0, "startedAt": "", "mode": "", "format": "" }),
     };
     v.to_string()
+}
+
+/// Classifies the live Windows OS cursor handle into semantic Recordly-style shapes.
+struct CursorClassifier {
+    hand: isize,
+    ibeam: isize,
+    cross: isize,
+    we: isize,
+    ns: isize,
+    nwse: isize,
+    nesw: isize,
+    all: isize,
+}
+impl CursorClassifier {
+    fn new() -> Self {
+        let load = |id| unsafe { LoadCursorW(None, id).map_or(0, |h| h.0 as isize) };
+        Self {
+            hand: load(IDC_HAND),
+            ibeam: load(IDC_IBEAM),
+            cross: load(IDC_CROSS),
+            we: load(IDC_SIZEWE),
+            ns: load(IDC_SIZENS),
+            nwse: load(IDC_SIZENWSE),
+            nesw: load(IDC_SIZENESW),
+            all: load(IDC_SIZEALL),
+        }
+    }
+    fn current(&self) -> crate::camera::CursorKind {
+        use crate::camera::CursorKind;
+        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+            return CursorKind::Arrow;
+        }
+        let h = ci.hCursor.0 as isize;
+        if h == 0 {
+            return CursorKind::Arrow;
+        }
+        if h == self.hand {
+            CursorKind::Pointer
+        } else if h == self.ibeam {
+            CursorKind::Text
+        } else if h == self.cross {
+            CursorKind::Crosshair
+        } else if h == self.we {
+            CursorKind::ResizeEw
+        } else if h == self.ns {
+            CursorKind::ResizeNs
+        } else if h == self.nwse {
+            CursorKind::ResizeNwse
+        } else if h == self.nesw {
+            CursorKind::ResizeNesw
+        } else if h == self.all {
+            CursorKind::Move
+        } else {
+            CursorKind::Arrow
+        }
+    }
 }
 
 // ---- formats ----
@@ -331,11 +429,18 @@ pub fn start(job: Job) {
         Target::Window(w) => w.rect,
     };
     STOP.store(false, Ordering::Relaxed);
-    let panel = Panel::open(area, job.cfg.record_countdown_seconds, matches!(job.target, Target::Area(_)));
+    PAUSED.store(false, Ordering::Relaxed);
+    DISCARD.store(false, Ordering::Relaxed);
+    CAM_SHOWN.store(true, Ordering::Relaxed);
+    let has_cam = !animation(job.cfg.record_format) && !job.cfg.record_camera.is_empty() && job.cfg.record_camera != "off";
+    let cam_anchor = if has_cam { crate::camera::bubble_initial_rect(area, &job.cfg).map(|x| x.0) } else { None };
+    let panel = Panel::open(area, job.cfg.record_countdown_seconds, matches!(job.target, Target::Area(_)), cam_anchor, has_cam);
     let ui = Remote::new();
     crate::gfx::work(move || {
         let r = run(&job, area, ui);
         *NOW.lock().unwrap() = None;
+        PAUSED.store(false, Ordering::Relaxed);
+        DISCARD.store(false, Ordering::Relaxed);
         ui.run(move || {
             if let Some(p) = panel {
                 Panel::close(p);
@@ -425,12 +530,13 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let paused_flag = Arc::new(AtomicBool::new(false));
     let part = |n: &str| Temp(out.with_file_name(format!(".{}.{n}", out.file_stem().unwrap_or_default().to_string_lossy())));
     let mut tracks = vec![];
     if !animation(cfg.record_format) {
         for (mic, i) in inputs(job) {
             let t = part(if mic { "mic.f32" } else { "system.f32" });
-            let (track, begin) = Track::start(i, t.0.clone()).with_context(|| tr(if mic { "Microphone" } else { "System sound" }))?;
+            let (track, begin) = Track::start(i, t.0.clone(), paused_flag.clone()).with_context(|| tr(if mic { "Microphone" } else { "System sound" }))?;
             tracks.push((mic, t, track, begin));
         }
     }
@@ -467,7 +573,7 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
         let _ = t.3.send(t0);
     }
     let cam = if !animation(cfg.record_format) && !cfg.record_camera.is_empty() && cfg.record_camera != "off" {
-        match crate::camera::CamRecorder::start(exe.clone(), cfg.record_camera.clone(), area, &out, cfg, ui) {
+        match crate::camera::CamRecorder::start(exe.clone(), cfg.record_camera.clone(), area, &out, cfg, ui, paused_flag.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
                 crate::log(&format!("camera start: {e:#}"));
@@ -483,30 +589,50 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
         output: out.clone(),
         started: iso_now(),
         from,
+        active_base: Duration::ZERO,
         length: None,
         mode: job.mode,
         format: cfg.record_format,
-        levels: tracks.iter().map(|t| t.2.level.clone()).collect(),
+        has_cam: cam.is_some(),
     });
     ui.run(|| crate::set_tray(&format!("HyprCapture: {}", tr("recording"))));
 
     let max = if cfg.record_max_seconds > 0 { Some(Duration::from_secs(cfg.record_max_seconds as u64)) } else { None };
     let mut n = 0u64;
     let mut broken = false;
+    let mut paused_total = Duration::ZERO;
+    let mut pause_from: Option<Instant> = None;
     let mut clicks: Vec<crate::camera::ClickEvent> = vec![];
     let mut cursor_trail: Vec<crate::camera::CursorSample> = vec![];
+    let cursor_cls = CursorClassifier::new();
     let mut lbtn_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
-    'all: while !STOP.load(Ordering::Relaxed) && max.is_none_or(|m| from.elapsed() < m) {
+    'all: while !STOP.load(Ordering::Relaxed) {
+        let is_paused = PAUSED.load(Ordering::Relaxed);
+        paused_flag.store(is_paused, Ordering::Relaxed);
+        if is_paused {
+            pause_from.get_or_insert_with(Instant::now);
+            let _ = g.next(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if let Some(pf) = pause_from.take() {
+            paused_total += pf.elapsed();
+        }
+        let elapsed = from.elapsed().saturating_sub(paused_total);
+        if max.is_some_and(|m| elapsed >= m) {
+            break;
+        }
         if cfg.record_track_clicks && !animation(cfg.record_format) {
             let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
             let cp = cursor_pos();
-            let now_t = from.elapsed().as_secs_f64();
+            let now_t = elapsed.as_secs_f64();
             if area.has(cp.0, cp.1) {
                 let nx = ((cp.0 - area.x) as f32 / area.w.max(1) as f32).clamp(0.0, 1.0);
                 let ny = ((cp.1 - area.y) as f32 / area.h.max(1) as f32).clamp(0.0, 1.0);
-                let should_push = cursor_trail.last().is_none_or(|l| now_t - l.t >= 0.015 || (nx - l.x).hypot(ny - l.y) > 0.002 || l.down != down);
+                let kind = cursor_cls.current();
+                let should_push = cursor_trail.last().is_none_or(|l| now_t - l.t >= 0.015 || (nx - l.x).hypot(ny - l.y) > 0.002 || l.down != down || l.kind != kind);
                 if should_push {
-                    cursor_trail.push(crate::camera::CursorSample { t: now_t, x: nx, y: ny, down });
+                    cursor_trail.push(crate::camera::CursorSample { t: now_t, x: nx, y: ny, down, kind });
                 }
                 if down && !lbtn_down {
                     clicks.push(crate::camera::ClickEvent { t: now_t, x: nx, y: ny });
@@ -514,10 +640,10 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
             }
             lbtn_down = down;
         }
-        let due = from.elapsed().as_nanos() as u64 * fps as u64 / 1_000_000_000 + 1;
+        let due = elapsed.as_nanos() as u64 * fps as u64 / 1_000_000_000 + 1;
         if n >= due {
             let next = Duration::from_nanos(n * 1_000_000_000 / fps as u64);
-            let wait = next.saturating_sub(from.elapsed());
+            let wait = next.saturating_sub(elapsed).min(Duration::from_millis(20));
             std::thread::sleep(wait);
             continue;
         }
@@ -531,16 +657,33 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
                 break 'all;
             }
             n += 1;
-            if STOP.load(Ordering::Relaxed) {
+            if STOP.load(Ordering::Relaxed) || PAUSED.load(Ordering::Relaxed) {
                 break;
             }
         }
     }
-    let length = from.elapsed();
+    if let Some(pf) = pause_from.take() {
+        paused_total += pf.elapsed();
+    }
+    let length = from.elapsed().saturating_sub(paused_total);
+    let discarded = DISCARD.load(Ordering::Relaxed);
     drop(pipe);
     drop(g);
     if let Some(c) = cam {
-        c.finish();
+        c.finish(discarded);
+    }
+    if discarded {
+        ui.run(Panel::hide_all);
+        for (_, _, track, _) in tracks {
+            let _ = track.finish();
+        }
+        let _ = ff.kill();
+        let _ = ff.wait();
+        let _ = std::fs::remove_file(&out);
+        if cfg.screenshot_notification {
+            output::toast(&tr("Recording discarded"), &tr("No file was saved"), None);
+        }
+        return Ok(());
     }
     if !clicks.is_empty()
         && let Ok(json) = serde_json::to_string(&clicks)
@@ -651,7 +794,7 @@ pub fn animate(exe: &Path, from: &Path, out: &Path, cfg: &Config, length: Durati
     }
 }
 
-// ---- the frame and the control on screen ----
+// ---- the frame and the sleek floating pill control on screen ----
 struct Panel {
     area: RectF,
     count: Instant,
@@ -662,12 +805,15 @@ struct Bar {
     ui: Ui,
     scale: f32,
     count: bool,
+    has_cam: bool,
     born: Instant,
+    drag: Option<((i32, i32), (i32, i32), bool)>,
+    drag_zone: RectF,
 }
 thread_local!(static SHOWN: RefCell<Vec<Rc<Window>>> = const { RefCell::new(vec![]) });
 impl Panel {
-    /// A click-through frame around the area and a small control with the time.
-    fn open(area: Rect, seconds: u32, frame: bool) -> Option<()> {
+    /// A click-through frame around the area and a sleek floating recording pill (`[■ 0:04 | ⏸ (📷) 🗑]`).
+    fn open(area: Rect, seconds: u32, frame: bool, cam_anchor: Option<Rect>, has_cam: bool) -> Option<()> {
         let mons = monitors();
         let m = mons.iter().find(|m| m.rect.has(area.x + area.w / 2, area.y + area.h / 2)).or(mons.first())?;
         let s = m.scale;
@@ -680,13 +826,25 @@ impl Panel {
             let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
             list.extend(Window::open(Options { title: "HyprCapture recording frame", rect: r, style: WS_POPUP, ex, hdr: None }, Rc::new(RefCell::new(v))));
         }
-        let (bw, bh) = ((150.0 * s) as i32, (40.0 * s) as i32);
-        // Below the area when there is room, else inside the lower edge of the screen.
-        let y = if area.b() + bh + (16.0 * s) as i32 <= m.work.b() { area.b() + (10.0 * s) as i32 } else { m.work.b() - bh - (16.0 * s) as i32 };
-        let x = (area.x + area.w / 2 - bw / 2).clamp(m.work.x + 8, (m.work.r() - bw - 8).max(m.work.x + 8));
-        let v = Bar { ui: Ui::default(), scale: s, count: seconds > 0, born: Instant::now() };
+        // Extra 8px padding around the pill for soft elevation shadow.
+        let pill_w = if has_cam { 226.0 } else { 192.0 };
+        let (bw, bh) = (((pill_w + 16.0) * s).round() as i32, ((44.0 + 16.0) * s).round() as i32);
+        let (x, y) = if let Some(cr) = cam_anchor {
+            // Center directly beneath the floating camera bubble (matching Recordly/Loom reference).
+            let cx = cr.x + cr.w / 2 - bw / 2;
+            let cy = cr.b() + (6.0 * s) as i32;
+            (
+                cx.clamp(m.work.x + 8, (m.work.r() - bw - 8).max(m.work.x + 8)),
+                cy.clamp(m.work.y + 8, (m.work.b() - bh - 8).max(m.work.y + 8)),
+            )
+        } else {
+            let y = if area.b() + bh + (12.0 * s) as i32 <= m.work.b() { area.b() + (6.0 * s) as i32 } else { m.work.b() - bh - (14.0 * s) as i32 };
+            let x = (area.x + area.w / 2 - bw / 2).clamp(m.work.x + 8, (m.work.r() - bw - 8).max(m.work.x + 8));
+            (x, y)
+        };
+        let v = Bar { ui: Ui::default(), scale: s, count: seconds > 0, has_cam, born: Instant::now(), drag: None, drag_zone: RectF::default() };
         list.extend(Window::open(
-            Options { title: "HyprCapture recording", rect: Rect::new(x, y, bw, bh), style: WS_POPUP, ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, hdr: None },
+            Options { title: "HyprCapture recording", rect: Rect::new(x, y, bw, bh), style: WS_POPUP, ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, hdr: None },
             Rc::new(RefCell::new(v)),
         ));
         for w in &list {
@@ -727,34 +885,158 @@ impl View for Bar {
         let t = Theme::system();
         let (ww, wh) = (w.size.get().0 as f32 / self.scale, w.size.get().1 as f32 / self.scale);
         let now = NOW.lock().unwrap().clone();
-        let secs = now.as_ref().map_or(0, |n| n.length.unwrap_or_else(|| n.from.elapsed()).as_secs());
-        let mut end = false;
+        let paused = PAUSED.load(Ordering::Relaxed);
+        let cam_shown = CAM_SHOWN.load(Ordering::Relaxed);
+        let has_cam = now.as_ref().map_or(self.has_cam, |n| n.has_cam);
+        let secs = now.as_ref().map_or(0, |n| n.elapsed().as_secs());
+        let mut do_stop = false;
+        let mut do_pause = false;
+        let mut do_cam = false;
+        let mut do_discard = false;
         let k = ease(self.born.elapsed().as_secs_f32() / 0.14);
         let a = self.ui.frame(c, self.scale, |ui, c| {
             c.layer(k, None, || {
-                let r = RectF::new(0.0, 0.0, ww, wh);
-                ui.panel(c, r, &t);
-                c.circle((18.0, wh / 2.0), 5.0, if now.is_some() { RED } else { t.muted });
-                let text = if now.is_none() && self.count { tr("Get ready") } else { format!("{:02}:{:02}", secs / 60, secs % 60) };
-                c.text(&text, RectF::new(32.0, 0.0, 74.0, wh), &ui_font(14.0), t.ink, Align::Left);
-                for (i, l) in now.iter().flat_map(|n| &n.levels).enumerate() {
-                    let v = f32::from_bits(l.load(Ordering::Relaxed));
-                    let v = ((20.0 * v.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
-                    let x = 92.0 + i as f32 * 7.0;
-                    c.rrect(RectF::new(x, 11.0, 4.0, wh - 22.0), 2.0, t.hover);
-                    let bh = (wh - 22.0) * v;
-                    c.rrect(RectF::new(x, wh - 11.0 - bh, 4.0, bh), 2.0, t.ink);
+                let pill = RectF::new(8.0, 8.0, (ww - 16.0).max(40.0), (wh - 16.0).max(32.0));
+                let rad = pill.h * 0.5;
+                ui.cover(pill);
+                self.drag_zone = pill;
+
+                // Soft layered shadow + crisp rounded-full pill surface
+                c.rrect(pill.offset(0.0, 3.0).inset(-1.0), rad + 1.0, alpha(rgb(0x000000), if t.dark { 0.38 } else { 0.16 }));
+                c.rrect(pill.offset(0.0, 1.0), rad, alpha(rgb(0x000000), if t.dark { 0.24 } else { 0.08 }));
+                let pill_bg = if t.dark { rgb(0x1b1b1f) } else { rgb(0xffffff) };
+                let pill_bd = if t.dark { rgb(0x32323a) } else { rgb(0xe4e4e7) };
+                c.rrect(pill, rad, pill_bg);
+                c.frame(pill.inset(0.5), rad - 0.5, 1.0, pill_bd);
+
+                // Left group: Red rounded-square Stop button + Timer (click to Stop & Save)
+                let red = rgb(0xef4444);
+                let stop_w = 88.0;
+                let stop_r = RectF::new(pill.x + 6.0, pill.y + 4.0, stop_w, pill.h - 8.0);
+                let (s_hot, _, s_click) = ui.behave(id("rec_stop"), stop_r, true);
+                let sh = ui.anim(id("rec_stop"), s_hot as u32 as f32, 90.0);
+                if sh > 0.01 {
+                    c.rrect(stop_r, (pill.h - 8.0) * 0.5, alpha(red, 0.12 * sh));
                 }
-                end = ui.icon(c, RectF::new(ww - 38.0, 2.0, 36.0, 36.0), &t, "stop", 0.0, false, true, "");
+                let sq = RectF::new(stop_r.x + 11.0, stop_r.cy() - 6.0, 12.0, 12.0);
+                c.rrect(sq, 3.2, if paused { t.muted } else { red });
+
+                let text = if now.is_none() && self.count {
+                    tr("Ready")
+                } else {
+                    format!("{}:{:02}", secs / 60, secs % 60)
+                };
+                let time_col = if paused { t.muted } else if now.is_some() { red } else { t.ink };
+                c.text(&text, RectF::new(sq.r() + 9.0, pill.y, stop_r.r() - sq.r() - 12.0, pill.h), &ui_medium(14.0), time_col, Align::Left);
+                if s_click && self.drag.is_none_or(|d| !d.2) {
+                    do_stop = true;
+                }
+
+                // Crisp vertical divider
+                let div_x = stop_r.r() + 4.0;
+                c.fill(RectF::new(div_x, pill.cy() - 9.0, 1.0, 18.0), pill_bd);
+
+                // Right action icons: Pause/Resume, optional Camera show/hide, Discard
+                let mut ix = div_x + 8.0;
+                let btn_sz = 32.0;
+                let iy = pill.cy() - btn_sz * 0.5;
+
+                // Pause / Resume
+                let pr = RectF::new(ix, iy, btn_sz, btn_sz);
+                let (p_hot, _, p_click) = ui.behave(id("rec_pause"), pr, now.is_some());
+                let ph = ui.anim(id("rec_pause"), p_hot as u32 as f32, 90.0);
+                if ph > 0.01 {
+                    c.circle(pr.center(), 14.0, alpha(t.hover, ph));
+                }
+                c.icon(if paused { "play" } else { "pause" }, pr, 18.0, 0.0, alpha(t.ink, if now.is_some() { 1.0 } else { 0.35 }));
+                if p_click {
+                    do_pause = true;
+                }
+                ix += btn_sz + 2.0;
+
+                // Camera bubble visibility toggle (when camera is active)
+                if has_cam {
+                    let cr = RectF::new(ix, iy, btn_sz, btn_sz);
+                    let (c_hot, _, c_click) = ui.behave(id("rec_cam"), cr, true);
+                    let ch = ui.anim(id("rec_cam"), c_hot as u32 as f32, 90.0);
+                    if ch > 0.01 {
+                        c.circle(cr.center(), 14.0, alpha(t.hover, ch));
+                    }
+                    c.icon("videocam", cr, 17.5, 0.0, alpha(t.ink, if cam_shown { 1.0 } else { 0.38 }));
+                    if c_click {
+                        do_cam = true;
+                    }
+                    ix += btn_sz + 2.0;
+                }
+
+                // Discard recording (trash icon)
+                let dr = RectF::new(ix, iy, btn_sz, btn_sz);
+                let (d_hot, _, d_click) = ui.behave(id("rec_discard"), dr, true);
+                let dh = ui.anim(id("rec_discard"), d_hot as u32 as f32, 90.0);
+                if dh > 0.01 {
+                    c.circle(dr.center(), 14.0, alpha(red, 0.14 * dh));
+                }
+                c.icon("delete", dr, 17.5, 0.0, crate::gfx::mix(red, t.muted, dh));
+                if d_click {
+                    do_discard = true;
+                }
             });
         });
-        if end {
+        if do_stop {
             stop();
+        } else if do_pause {
+            toggle_pause();
+            w.redraw();
+        } else if do_cam {
+            toggle_cam_bubble();
+            w.redraw();
+        } else if do_discard {
+            discard();
         }
         a || k < 1.0
     }
     fn event(&mut self, ev: Ev, w: &Rc<Window>) {
-        self.ui.event(&ev, self.scale);
+        match ev {
+            Ev::Down(Btn::Left) => {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(w.hwnd, &mut rect);
+                    SetCapture(w.hwnd);
+                }
+                self.drag = Some((cursor_pos(), (rect.left, rect.top), false));
+                self.ui.event(&ev, self.scale);
+            }
+            Ev::Move(_) => {
+                if let Some((start_c, start_w, moved)) = &mut self.drag {
+                    let now = cursor_pos();
+                    let dx = now.0 - start_c.0;
+                    let dy = now.1 - start_c.1;
+                    if *moved || dx.abs() + dy.abs() > 5 {
+                        *moved = true;
+                        let sz = w.size.get();
+                        unsafe {
+                            let _ = SetWindowPos(w.hwnd, Some(HWND_TOPMOST), start_w.0 + dx, start_w.1 + dy, sz.0, sz.1, SWP_NOACTIVATE | SWP_NOSIZE);
+                        }
+                        return;
+                    }
+                }
+                self.ui.event(&ev, self.scale);
+            }
+            Ev::Up(Btn::Left) => {
+                let was_drag = self.drag.take().is_some_and(|d| d.2);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if !was_drag {
+                    self.ui.event(&ev, self.scale);
+                } else {
+                    self.ui.event(&Ev::Leave, self.scale);
+                }
+            }
+            _ => {
+                self.ui.event(&ev, self.scale);
+            }
+        }
         w.redraw();
     }
 }

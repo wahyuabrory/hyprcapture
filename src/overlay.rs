@@ -79,6 +79,9 @@ struct Overlay {
     leaving: Option<Instant>,
     edit: Option<(Editor, Target)>,
     devices: (Vec<(String, String)>, Vec<(String, String)>),
+    cameras: Vec<String>,
+    cameras_loaded: bool,
+    rec_more: bool,
     error: String,
     scale: f32,
 }
@@ -160,9 +163,15 @@ fn start(req: Request) -> Result<()> {
         leaving: None,
         edit: None,
         devices: Default::default(),
+        cameras: vec![],
+        cameras_loaded: false,
+        rec_more: false,
         error: String::new(),
         scale,
     }));
+    if v.borrow().record {
+        v.borrow_mut().load_record_devices();
+    }
     let w = Window::open(Options { title: "HyprCapture overlay", rect: area, style: WS_POPUP, ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hdr: white }, v.clone())?;
     w.exclude_from_capture();
     if let Some(r) = v.borrow().req.area {
@@ -413,14 +422,14 @@ enum Ctl {
     Mode(Mode),
     Range,
     Sel(&'static str),
-    Cursor,
+    CamShape,
+    More,
     /// The window without space around it.
     Only,
     Record,
     Close,
     Ok,
     Gap,
-    Gain(bool),
 }
 impl Overlay {
     fn area(&self) -> Rect {
@@ -769,6 +778,28 @@ impl Overlay {
         }
     }
 
+    fn load_record_devices(&mut self) {
+        if self.devices.0.is_empty() && self.devices.1.is_empty() {
+            self.devices = crate::audio::devices();
+        }
+        if self.cameras_loaded {
+            return;
+        }
+        self.cameras_loaded = true;
+        if let Some(exe) = record::ffmpeg(&self.cfg) {
+            let ui = Remote::new();
+            std::thread::spawn(move || {
+                let list = crate::camera::devices(&exe);
+                ui.run(move || {
+                    if let Some((w, v)) = CURRENT.with_borrow(|c| c.clone()) {
+                        v.borrow_mut().cameras = list;
+                        w.redraw();
+                    }
+                });
+            });
+        }
+    }
+
     // ---- toolbar ----
     fn rows(&self) -> Vec<Vec<Ctl>> {
         let mut a = vec![Ctl::Mode(Mode::Fullscreen)];
@@ -776,17 +807,28 @@ impl Overlay {
             a.extend([Ctl::Mode(Mode::Region), Ctl::Mode(Mode::Window)]);
         }
         a.push(Ctl::Gap);
-        if self.cfg.show_hdr_control && self.mons.iter().any(|m| m.hdr.is_some()) && !self.record {
-            a.push(Ctl::Range);
-        }
-        if self.mons.len() > 1 {
-            a.push(Ctl::Sel("Full"));
-        }
-        if !self.record {
+        if self.record {
+            // Single clean, focused recording bar: Camera (+ shape), Sound, Format, and More (...) for advanced options.
+            if !record::animation(self.cfg.record_format) {
+                a.push(Ctl::Sel("Camera"));
+                if !self.cfg.record_camera.is_empty() && self.cfg.record_camera != "off" {
+                    a.push(Ctl::CamShape);
+                }
+                a.push(Ctl::Sel("Sound"));
+            }
+            a.push(Ctl::Sel("Format"));
+            a.push(Ctl::More);
+        } else {
+            if self.cfg.show_hdr_control && self.mons.iter().any(|m| m.hdr.is_some()) {
+                a.push(Ctl::Range);
+            }
+            if self.mons.len() > 1 {
+                a.push(Ctl::Sel("Full"));
+            }
             a.push(Ctl::Only);
-        }
-        if self.record || !self.cfg.window_only {
-            a.push(Ctl::Sel("Bg"));
+            if !self.cfg.window_only {
+                a.push(Ctl::Sel("Bg"));
+            }
         }
         a.push(Ctl::Gap);
         if self.req.pick.is_none() && self.req.reply.is_none() {
@@ -796,32 +838,7 @@ impl Overlay {
         if self.pending.is_some() {
             a.push(Ctl::Ok);
         }
-        let mut v = vec![a];
-        if self.record {
-            v.push(vec![Ctl::Sel("Codec"), Ctl::Sel("Format"), Ctl::Sel("FPS"), Ctl::Sel("Duration"), Ctl::Sel("Backend"), Ctl::Cursor]);
-            let s = self.cfg.record_audio;
-            let mut b = vec![Ctl::Sel("Sound")];
-            if matches!(s, Sound::System | Sound::Mix) {
-                b.push(Ctl::Sel("Source"));
-            }
-            if matches!(s, Sound::Microphone | Sound::Mix) {
-                b.push(Ctl::Sel("Mic"));
-            }
-            if s == Sound::Mix {
-                b.push(Ctl::Sel("Mix"));
-            }
-            if matches!(s, Sound::Microphone | Sound::Mix) {
-                b.push(Ctl::Sel("AEC"));
-            }
-            v.push(b);
-            match s {
-                Sound::Mix if self.cfg.record_audio_mix == MixPreset::Manual => v.push(vec![Ctl::Gain(false), Ctl::Gain(true)]),
-                Sound::Mix | Sound::Off => {}
-                Sound::System => v.push(vec![Ctl::Gain(false)]),
-                Sound::Microphone => v.push(vec![Ctl::Gain(true)]),
-            }
-        }
-        v
+        vec![a]
     }
     /// Shown words and the current index of a drop-down.
     fn choices(&self, k: &str) -> (Vec<String>, usize) {
@@ -845,6 +862,20 @@ impl Overlay {
             (v, i)
         };
         match k {
+            "Camera" => {
+                let mut v = vec![tr("Off")];
+                v.extend(self.cameras.iter().cloned());
+                let cur = &c.record_camera;
+                let i = if cur.is_empty() || cur == "off" {
+                    0
+                } else if let Some(pos) = self.cameras.iter().position(|n| n == cur) {
+                    pos + 1
+                } else {
+                    v.push(cur.clone());
+                    v.len() - 1
+                };
+                (v, i)
+            }
             "Full" => (all(FullScope::ALL, FullScope::key), c.fullscreen_scope.index()),
             "Bg" => (all(WindowBg::ALL, WindowBg::key), c.window_background.index()),
             "Codec" => (all(Codec::ALL, Codec::key), c.record_codec.index()),
@@ -867,6 +898,15 @@ impl Overlay {
         let c = &mut self.cfg;
         self.error.clear();
         match k {
+            "Camera" => {
+                c.record_camera = if i == 0 {
+                    "off".into()
+                } else if let Some(name) = self.cameras.get(i - 1) {
+                    name.clone()
+                } else {
+                    c.record_camera.clone()
+                };
+            }
             "Full" => c.fullscreen_scope = FullScope::ALL[i],
             "Bg" => {
                 c.window_background = WindowBg::ALL[i];
@@ -900,15 +940,22 @@ impl Overlay {
     }
     fn width(&self, g: &Gpu, c: Ctl) -> f32 {
         match c {
-            Ctl::Mode(_) | Ctl::Record | Ctl::Close | Ctl::Ok => 38.0,
+            Ctl::Mode(_) | Ctl::Record | Ctl::Close | Ctl::Ok | Ctl::More => 38.0,
+            Ctl::CamShape => {
+                let lbl = match self.cfg.record_camera_shape {
+                    CameraShape::Circle => tr("Circle"),
+                    CameraShape::Rounded => tr("Rounded"),
+                    CameraShape::Phone => tr("Phone"),
+                };
+                g.measure(&lbl, &ui_font(12.5)).0 + 20.0
+            }
             Ctl::Gap => 9.0,
             Ctl::Range => 104.0,
             Ctl::Only => g.measure(&tr("App only"), &ui_font(13.0)).0 + 52.0,
-            Ctl::Cursor => g.measure(&tr("Cursor"), &ui_font(13.0)).0 + 52.0,
-            Ctl::Gain(_) => 280.0,
             Ctl::Sel(k) => {
                 let (v, i) = self.choices(k);
-                (g.measure(&tr(k), &ui_font(13.0)).0 + g.measure(&v[i], &ui_font(13.0)).0 + 40.0).min(230.0)
+                let max_w = if k == "Camera" { 190.0 } else { 180.0 };
+                (g.measure(&tr(k), &ui_font(13.0)).0 + g.measure(&v[i], &ui_font(13.0)).0 + 38.0).min(max_w)
             }
         }
     }
@@ -954,6 +1001,28 @@ impl Overlay {
                                 did = Some(*k);
                             }
                         }
+                        Ctl::CamShape => {
+                            let lbl = match self.cfg.record_camera_shape {
+                                CameraShape::Circle => tr("Circle"),
+                                CameraShape::Rounded => tr("Rounded"),
+                                CameraShape::Phone => tr("Phone"),
+                            };
+                            let br = RectF::new(q.x, q.y + 4.0, q.w, 28.0);
+                            c.rrect(br, 6.0, alpha(t.hover, 0.7));
+                            c.frame(br.inset(0.5), 5.5, 1.0, t.border);
+                            if ui.button(c, br, &t, &lbl, false, true) {
+                                self.cfg.record_camera_shape = match self.cfg.record_camera_shape {
+                                    CameraShape::Circle => CameraShape::Rounded,
+                                    CameraShape::Rounded => CameraShape::Phone,
+                                    CameraShape::Phone => CameraShape::Circle,
+                                };
+                            }
+                        }
+                        Ctl::More => {
+                            if ui.icon(c, q, &t, "tune", 0.0, self.rec_more, true, &tr("Recording options")) {
+                                self.rec_more = !self.rec_more;
+                            }
+                        }
                         Ctl::Record => {
                             if ui.icon(c, q, &t, "radio_button_checked", 0.0, self.record, true, &tr("Record")) {
                                 did = Some(*k);
@@ -970,9 +1039,6 @@ impl Overlay {
                             }
                         }
                         Ctl::Range => self.range(ui, c, q),
-                        Ctl::Cursor => {
-                            ui.toggle(c, q.inset(4.0), &t, &tr("Cursor"), &mut self.cfg.include_cursor);
-                        }
                         Ctl::Only => {
                             ui.toggle(c, q.inset(4.0), &t, &tr("App only"), &mut self.cfg.window_only);
                         }
@@ -982,17 +1048,18 @@ impl Overlay {
                                 chosen = Some((k, i));
                             }
                         }
-                        Ctl::Gain(mic) => {
-                            let v = if mic { &mut self.cfg.record_audio_mic_gain } else { &mut self.cfg.record_audio_system_gain };
-                            let mut f = *v as f32;
-                            ui.slider(c, q.inset(3.0), &t, &tr(if mic { "Microphone" } else { "System" }), &mut f, -61.0, 24.0, 1.0);
-                            *v = f as i32;
-                        }
                     }
                 }
             }
             if nw > 0.0 {
                 c.text(&note, RectF::new(r.x + 8.0, r.b() - 28.0, r.w - 16.0, 22.0), &ui_font(12.0), if t.dark { rgb(0xf5b84c) } else { rgb(0x9a5b00) }, Align::Center);
+            }
+
+            // Clean floating "Recording options" popover tucked away unless requested.
+            if self.record && self.rec_more {
+                if let Some(ch) = self.draw_rec_more(ui, c, r, m) {
+                    chosen = Some(ch);
+                }
             }
         });
         if let Some((k, i)) = chosen {
@@ -1010,9 +1077,10 @@ impl Overlay {
             }
             Some(Ctl::Record) => {
                 self.record = !self.record;
+                self.rec_more = false;
                 self.error.clear();
-                if self.record && self.devices.0.is_empty() {
-                    self.devices = crate::audio::devices();
+                if self.record {
+                    self.load_record_devices();
                 }
             }
             Some(Ctl::Close) => self.leave(),
@@ -1023,6 +1091,116 @@ impl Overlay {
             }
             _ => {}
         }
+    }
+
+    fn draw_rec_more(&mut self, ui: &mut Ui, c: &Canvas, bar: RectF, bounds: RectF) -> Option<(&'static str, usize)> {
+        let t = self.theme;
+        let s = self.cfg.record_audio;
+        let has_cam = !self.cfg.record_camera.is_empty() && self.cfg.record_camera != "off" && !record::animation(self.cfg.record_format);
+        let mut audio_rows = 0usize;
+        if !record::animation(self.cfg.record_format) {
+            if matches!(s, Sound::System | Sound::Mix) { audio_rows += 1; }
+            if matches!(s, Sound::Microphone | Sound::Mix) { audio_rows += 2; } // Mic + AEC
+            if s == Sound::Mix { audio_rows += 1; }
+            if matches!(s, Sound::System | Sound::Microphone) || (s == Sound::Mix && self.cfg.record_audio_mix == MixPreset::Manual) {
+                audio_rows += if s == Sound::Mix { 2 } else { 1 };
+            }
+        }
+        let pop_w = 316.0;
+        let mut pop_h = 16.0 + 20.0 + 4.0 * 32.0 + 2.0 * 28.0 + 8.0; // Video section + 4 selects + 2 toggles
+        if self.mons.len() > 1 {
+            pop_h += 32.0;
+        }
+        if audio_rows > 0 {
+            pop_h += 28.0 + audio_rows as f32 * 32.0;
+        }
+        if has_cam {
+            pop_h += 58.0;
+        }
+        let px = (bar.cx() - pop_w * 0.5).clamp(bounds.x + 12.0, (bounds.r() - pop_w - 12.0).max(bounds.x + 12.0));
+        let py = (bar.y - pop_h - 10.0).max(bounds.y + 12.0);
+        let pop = RectF::new(px, py, pop_w, pop_h);
+        ui.panel(c, pop, &t);
+
+        let x = pop.x + 14.0;
+        let w = pop.w - 28.0;
+        let mut y = pop.y + 12.0;
+        let mut chosen = None;
+
+        c.text(&tr("Video"), RectF::new(x, y, w, 18.0), &ui_bold(12.0), t.muted, Align::Left);
+        y += 22.0;
+
+        for k in ["FPS", "Codec", "Duration", "Bg"] {
+            let (items, cur) = self.choices(k);
+            let sr = RectF::new(x, y, w, 28.0);
+            c.rrect(sr, 6.0, alpha(t.hover, 0.55));
+            c.frame(sr.inset(0.5), 5.5, 1.0, alpha(t.border, 0.8));
+            if let Some(i) = ui.select(c, sr, &t, k, &tr(k), &items, cur, bounds) {
+                chosen = Some((k, i));
+            }
+            y += 32.0;
+        }
+        if self.mons.len() > 1 {
+            let (items, cur) = self.choices("Full");
+            let sr = RectF::new(x, y, w, 28.0);
+            c.rrect(sr, 6.0, alpha(t.hover, 0.55));
+            c.frame(sr.inset(0.5), 5.5, 1.0, alpha(t.border, 0.8));
+            if let Some(i) = ui.select(c, sr, &t, "Full", &tr("Full"), &items, cur, bounds) {
+                chosen = Some(("Full", i));
+            }
+            y += 32.0;
+        }
+        ui.toggle(c, RectF::new(x, y, w, 26.0), &t, &tr("Include cursor"), &mut self.cfg.include_cursor);
+        y += 28.0;
+        ui.toggle(c, RectF::new(x, y, w, 26.0), &t, &tr("Track clicks & smooth cursor"), &mut self.cfg.record_track_clicks);
+        y += 30.0;
+
+        if audio_rows > 0 {
+            c.fill(RectF::new(x, y, w, 1.0), t.border);
+            y += 8.0;
+            c.text(&tr("Audio"), RectF::new(x, y, w, 18.0), &ui_bold(12.0), t.muted, Align::Left);
+            y += 22.0;
+            for (show, k) in [
+                (matches!(s, Sound::System | Sound::Mix), "Source"),
+                (matches!(s, Sound::Microphone | Sound::Mix), "Mic"),
+                (s == Sound::Mix, "Mix"),
+                (matches!(s, Sound::Microphone | Sound::Mix), "AEC"),
+            ] {
+                if !show {
+                    continue;
+                }
+                let (items, cur) = self.choices(k);
+                let sr = RectF::new(x, y, w, 28.0);
+                c.rrect(sr, 6.0, alpha(t.hover, 0.55));
+                c.frame(sr.inset(0.5), 5.5, 1.0, alpha(t.border, 0.8));
+                if let Some(i) = ui.select(c, sr, &t, k, &tr(k), &items, cur, bounds) {
+                    chosen = Some((k, i));
+                }
+                y += 32.0;
+            }
+            if matches!(s, Sound::System) || (s == Sound::Mix && self.cfg.record_audio_mix == MixPreset::Manual) {
+                let mut f = self.cfg.record_audio_system_gain as f32;
+                ui.slider(c, RectF::new(x, y, w, 28.0), &t, &tr("System"), &mut f, -61.0, 24.0, 1.0);
+                self.cfg.record_audio_system_gain = f as i32;
+                y += 32.0;
+            }
+            if matches!(s, Sound::Microphone) || (s == Sound::Mix && self.cfg.record_audio_mix == MixPreset::Manual) {
+                let mut f = self.cfg.record_audio_mic_gain as f32;
+                ui.slider(c, RectF::new(x, y, w, 28.0), &t, &tr("Microphone"), &mut f, -61.0, 24.0, 1.0);
+                self.cfg.record_audio_mic_gain = f as i32;
+                y += 32.0;
+            }
+        }
+
+        if has_cam {
+            c.fill(RectF::new(x, y, w, 1.0), t.border);
+            y += 8.0;
+            c.text(&tr("Camera"), RectF::new(x, y, w, 18.0), &ui_bold(12.0), t.muted, Align::Left);
+            y += 22.0;
+            ui.toggle(c, RectF::new(x, y, w, 26.0), &t, &tr("Mirror camera"), &mut self.cfg.record_camera_mirror);
+        }
+
+        chosen
     }
     fn range(&mut self, ui: &mut Ui, c: &Canvas, q: RectF) {
         let t = self.theme;

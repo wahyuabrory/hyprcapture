@@ -24,22 +24,40 @@ pub struct Theme {
     pub accent: Color,
 }
 pub const RED: Color = rgb(0xd4303e);
+static APP_THEME_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set app-wide theme preference (0 = System, 1 = Light, 2 = Dark) so every window stays consistent.
+pub fn set_app_theme(theme: crate::config::AppTheme) {
+    let v = match theme {
+        crate::config::AppTheme::System => 0,
+        crate::config::AppTheme::Light => 1,
+        crate::config::AppTheme::Dark => 2,
+    };
+    APP_THEME_MODE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn app_dark() -> bool {
+    match APP_THEME_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => system_dark(),
+    }
+}
 impl Theme {
     pub fn new(dark: bool, accent: Color) -> Self {
-        let (surface, ink) = if dark { (rgb(0x141416), rgb(0xf4f4f5)) } else { (rgb(0xffffff), rgb(0x1c1c1e)) };
+        let (surface, ink) = if dark { (rgb(0x141416), rgb(0xf4f4f5)) } else { (rgb(0xffffff), rgb(0x18181b)) };
         Self {
             dark,
             surface,
-            border: mix(ink, surface, if dark { 0.18 } else { 0.16 }),
+            border: if dark { rgb(0x2a2a2f) } else { rgb(0xe4e4e7) },
             ink,
-            muted: mix(ink, surface, 0.62),
-            hover: mix(ink, surface, 0.08),
-            selected: mix(ink, surface, if dark { 0.16 } else { 0.10 }),
+            muted: if dark { rgb(0x9a9aa3) } else { rgb(0x71717a) },
+            hover: if dark { rgb(0x202025) } else { rgb(0xf4f4f5) },
+            selected: if dark { rgb(0x28282e) } else { rgb(0xebebef) },
             accent,
         }
     }
     pub fn system() -> Self {
-        Self::new(system_dark(), system_accent())
+        Self::new(app_dark(), system_accent())
     }
 }
 pub fn system_dark() -> bool {
@@ -109,6 +127,8 @@ pub struct Ui {
     shield: Option<RectF>,
     next_shield: Option<RectF>,
     in_popup: bool,
+    pending_select: Option<(u64, RectF, Vec<String>, usize, RectF, Theme, f32, bool)>,
+    picked_select: Option<(u64, usize)>,
 }
 
 impl Ui {
@@ -181,6 +201,9 @@ impl Ui {
         let had_press = self.pressed;
         c.with(Matrix3x2::scale(scale, scale), || {
             f(self, c);
+            if let Some((k, r, items, cur, bounds, t, o, open)) = self.pending_select.take() {
+                self.draw_select_popup(c, k, r, &items, cur, bounds, &t, o, open);
+            }
             self.draw_tip(c);
         });
         if had_press && !self.popup_open_frame && self.popup != 0 {
@@ -515,6 +538,12 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub fn select(&mut self, c: &Canvas, r: RectF, t: &Theme, key: &str, prefix: &str, items: &[String], cur: usize, bounds: RectF) -> Option<usize> {
         let k = id((key, "select"));
+        if let Some((pk, idx)) = self.picked_select
+            && pk == k
+        {
+            self.picked_select = None;
+            return Some(idx);
+        }
         let (hot, held, click) = self.behave(k, r, true);
         let open = self.popup == k;
         let h = self.anim(k, (hot || held || open) as u32 as f32, 90.0);
@@ -527,7 +556,7 @@ impl Ui {
             x += w + 5.0;
         }
         c.text(&label, RectF::new(x, r.y, r.r() - 22.0 - x, r.h), &ui_font(13.0), t.ink, Align::Left);
-        let o = self.anim(k ^ 1, open as u32 as f32, 120.0);
+        let o = self.anim(k ^ 1, open as u32 as f32, 110.0);
         c.icon("keyboard_arrow_down", RectF::new(r.r() - 21.0, r.y, 16.0, r.h), 15.0, 180.0 * o, t.muted);
         if click {
             self.popup = if open { 0 } else { k };
@@ -536,15 +565,19 @@ impl Ui {
             self.animating = true;
             return None;
         }
-        if o <= 0.01 {
-            return None;
+        if o > 0.01 {
+            // Defer drawing the dropdown menu until the end of `Ui::frame` so rows below never paint over it.
+            self.pending_select = Some((k, r, items.to_vec(), cur, bounds, *t, o, open));
         }
+        None
+    }
+    fn draw_select_popup(&mut self, c: &Canvas, k: u64, r: RectF, items: &[String], cur: usize, bounds: RectF, t: &Theme, o: f32, open: bool) {
         let f = ui_font(13.0);
         let w = items.iter().map(|i| c.gpu.measure(i, &f).0).fold(r.w - 28.0, f32::max) + 40.0;
         let full = items.len() as f32 * 30.0 + 10.0;
         let up = r.y - bounds.y > bounds.b() - r.b();
         let ph = full.min(if up { r.y - bounds.y } else { bounds.b() - r.b() } - 12.0).min(420.0);
-        let slide = (1.0 - o) * 5.0;
+        let slide = (1.0 - o) * 4.0;
         let y = if up { r.y - ph - 6.0 + slide } else { r.b() + 6.0 - slide };
         let p = RectF::new(r.x.min(bounds.r() - w - 4.0).max(bounds.x + 4.0), y, w, ph);
         let mut pick = None;
@@ -566,10 +599,11 @@ impl Ui {
                 }
             });
         });
-        if pick.is_some() {
+        if let Some(idx) = pick {
             self.popup = 0;
+            self.picked_select = Some((k, idx));
+            self.animating = true;
         }
-        pick
     }
     /// Draw a floating panel now and keep it above by registering its area.
     pub fn overlay_popup(&mut self, c: &Canvas, p: RectF, a: f32, open: bool, t: &Theme, f: impl FnOnce(&mut Ui, &Canvas)) {
