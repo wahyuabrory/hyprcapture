@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -328,9 +328,58 @@ struct Preview {
     rows: i32,
     note: String,
     state: Arc<AtomicU8>,
+    auto: Arc<AtomicBool>,
+    recenter: Arc<AtomicBool>,
+    space_down: bool,
+    enter_down: bool,
     born: Instant,
 }
 thread_local!(static LIVE: RefCell<Option<(Vec<Rc<Window>>, Rc<RefCell<Preview>>)>> = const { RefCell::new(None) });
+
+fn send_wheel_raw(delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    unsafe {
+        let i = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: delta as u32, dwFlags: MOUSEEVENTF_WHEEL, ..Default::default() } },
+        };
+        SendInput(&[i], size_of::<INPUT>() as i32);
+    }
+}
+
+/// Send a smooth wheel scroll (`notches < 0` scrolls down, `notches > 0` scrolls up).
+/// Larger steps split into gentle 1-notch pulses so smooth-scrolling browsers do not overshoot.
+fn send_wheel(notches: f32, state: &AtomicU8) {
+    let sign = if notches < 0.0 { -1.0 } else { 1.0 };
+    let mut rem = notches.abs();
+    while rem > 0.01 && state.load(Ordering::Relaxed) == GO {
+        let step = if rem > 1.25 { 1.0 } else { rem };
+        let delta = (sign * step * 120.0).round() as i32;
+        send_wheel_raw(if delta == 0 { sign as i32 * 30 } else { delta });
+        rem -= step;
+        if rem > 0.01 {
+            std::thread::sleep(Duration::from_millis(28));
+        }
+    }
+}
+
+/// Pick a point comfortably inside `area` (away from borders/scrollbars) that does not hit `preview`.
+fn safe_scroll_point(area: Rect, preview: Rect) -> (i32, i32) {
+    let mx = (area.w / 6).min(24);
+    let my = (area.h / 6).min(24);
+    let inner = Rect::new(area.x + mx, area.y + my, (area.w - 2 * mx).max(1), (area.h - 2 * my).max(1));
+    let candidates = [
+        (inner.x + inner.w / 2, inner.y + inner.h / 2),
+        (inner.x + inner.w / 4, inner.y + inner.h / 2),
+        (inner.x + inner.w / 2, inner.y + inner.h / 4),
+        (inner.x + inner.w * 3 / 4, inner.y + inner.h / 2),
+        (inner.x + inner.w / 2, inner.y + inner.h * 3 / 4),
+        (inner.x + 8.min(inner.w / 2), inner.y + 8.min(inner.h / 2)),
+    ];
+    candidates.into_iter().find(|&(x, y)| !preview.has(x, y)).unwrap_or(candidates[0])
+}
 
 /// Begin after the overlay is closed. `notches` is the wheel step that started the session.
 pub fn start(area: Rect, m: Monitor, notches: f32) {
@@ -338,17 +387,34 @@ pub fn start(area: Rect, m: Monitor, notches: f32) {
         return;
     }
     let area = area.intersect(&m.rect);
+    let cfg = crate::config::Config::load().unwrap_or_default();
     let state = Arc::new(AtomicU8::new(GO));
+    let auto = Arc::new(AtomicBool::new(cfg.scroll_auto));
+    let recenter = Arc::new(AtomicBool::new(cfg.scroll_auto));
     let s = m.scale;
     let guide = Guide { all: RectF::new(0.0, 0.0, m.rect.w as f32, m.rect.h as f32), area: area.offset(-m.rect.x, -m.rect.y).into(), scale: s, born: Instant::now() };
-    let (pw, ph) = ((220.0 * s) as i32, (330.0 * s) as i32);
+    let (pw, ph) = ((220.0 * s) as i32, (368.0 * s) as i32);
     let gap = (20.0 * s) as i32;
-    let view = Rc::new(RefCell::new(Preview { ui: Ui::default(), scale: s, img: None, rows: area.h, note: tr("Scroll the page"), state: state.clone(), born: Instant::now() }));
+    let preview_rect = Rect::new(m.work.r() - pw - gap, m.work.b() - ph - gap, pw, ph);
+    let initial_note = tr(if cfg.scroll_auto { "Auto scrolling..." } else { "Scroll the page" });
+    let view = Rc::new(RefCell::new(Preview {
+        ui: Ui::default(),
+        scale: s,
+        img: None,
+        rows: area.h,
+        note: initial_note,
+        state: state.clone(),
+        auto: auto.clone(),
+        recenter: recenter.clone(),
+        space_down: unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } < 0,
+        enter_down: unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) } < 0,
+        born: Instant::now(),
+    }));
     let pass = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let open = || -> Result<Vec<Rc<Window>>> {
         Ok(vec![
             Window::open(Options { title: "HyprCapture scroll frame", rect: m.rect, style: WS_POPUP, ex: pass | WS_EX_TRANSPARENT | WS_EX_LAYERED, hdr: m.hdr }, Rc::new(RefCell::new(guide)))?,
-            Window::open(Options { title: "HyprCapture scroll", rect: Rect::new(m.work.r() - pw - gap, m.work.b() - ph - gap, pw, ph), style: WS_POPUP, ex: pass, hdr: m.hdr }, view.clone())?,
+            Window::open(Options { title: "HyprCapture scroll", rect: preview_rect, style: WS_POPUP, ex: pass, hdr: m.hdr }, view.clone())?,
         ])
     };
     match open() {
@@ -364,7 +430,7 @@ pub fn start(area: Rect, m: Monitor, notches: f32) {
     }
     let ui = Remote::new();
     crate::gfx::work(move || {
-        let r = follow(area, &m, notches, &state, ui);
+        let r = follow(area, preview_rect, &m, notches, &state, &auto, &recenter, ui);
         ui.run(move || {
             if let Some((w, _)) = LIVE.take() {
                 w.iter().for_each(|w| w.close());
@@ -380,18 +446,23 @@ pub fn start(area: Rect, m: Monitor, notches: f32) {
         });
     });
 }
-fn follow(area: Rect, m: &Monitor, notches: f32, state: &AtomicU8, ui: Remote) -> Result<Option<Image>> {
+fn follow(
+    area: Rect,
+    preview_rect: Rect,
+    m: &Monitor,
+    notches: f32,
+    state: &AtomicU8,
+    auto: &AtomicBool,
+    recenter: &AtomicBool,
+    ui: Remote,
+) -> Result<Option<Image>> {
     let hdr = m.hdr.filter(|_| crate::config::Config::load().is_ok_and(|c| c.screenshot_mode == crate::config::Dynamic::Hdr));
     let crop = area.offset(-m.rect.x, -m.rect.y);
     let mut s = Stream::new(Source::Monitor(m.handle), false, hdr)?;
     let first = s.next(Duration::from_secs(2), Some(crop))?.ok_or_else(|| anyhow::anyhow!("Windows sent no picture"))?;
     let mut page = Page::new(&first, hdr.unwrap_or(1.0));
-    unsafe {
-        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: (notches * 120.0) as i32 as u32, dwFlags: MOUSEEVENTF_WHEEL, ..Default::default() } } };
-        SendInput(&[i], size_of::<INPUT>() as i32);
-    }
     let tell = |page: &Page, note: String| {
-        let (img, rows) = (page.small((200.0 * m.scale) as i32, (234.0 * m.scale) as i32), page.len());
+        let (img, rows) = (page.small((200.0 * m.scale) as i32, (230.0 * m.scale) as i32), page.len());
         ui.run(move || {
             LIVE.with_borrow(|l| {
                 if let Some((w, v)) = l {
@@ -402,11 +473,209 @@ fn follow(area: Rect, m: &Monitor, notches: f32, state: &AtomicU8, ui: Remote) -
             });
         });
     };
-    tell(&page, tr("Scroll the page"));
+
+    if auto.load(Ordering::Relaxed) {
+        tell(&page, tr("Auto scrolling..."));
+        // Let the overlay finish closing before the first automatic wheel tick.
+        std::thread::sleep(Duration::from_millis(220));
+    } else {
+        send_wheel(notches, state);
+        tell(&page, tr("Scroll the page"));
+    }
+
     let begin = Instant::now();
     let mut wait: Option<(Image, Prints, i32, Fixed)> = None;
     let mut lost = false;
+
+    // Closed-loop adaptive auto-scroll state: targets ~35% of usable capture height per step.
+    let mut step_notches = 1.0f32;
+    let mut px_per_notch: Option<f32> = None;
+    let mut usable_h = page.h as f32;
+    let mut stalls = 0u8;
+    let mut recoveries = 0u8;
+    let mut was_auto = auto.load(Ordering::Relaxed);
+    let mut hover_paused = false;
+
     while state.load(Ordering::Relaxed) == GO && begin.elapsed() < MAX_TIME && !page.full() {
+        let is_auto = auto.load(Ordering::Relaxed);
+        if is_auto != was_auto {
+            was_auto = is_auto;
+            hover_paused = false;
+            stalls = 0;
+            recoveries = 0;
+            if let Some((i, p, d, f)) = wait.take() {
+                page.add(&i, p, d, &f);
+            }
+            tell(&page, tr(if is_auto { "Auto scrolling..." } else { "Scroll the page" }));
+        }
+
+        if is_auto {
+            if recenter.swap(false, Ordering::Relaxed) {
+                let cp = cursor_pos();
+                if preview_rect.has(cp.0, cp.1) || !area.has(cp.0, cp.1) {
+                    let (tx, ty) = safe_scroll_point(area, preview_rect);
+                    unsafe {
+                        let _ = SetCursorPos(tx, ty);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            let cp = cursor_pos();
+            if preview_rect.has(cp.0, cp.1) || !area.has(cp.0, cp.1) {
+                // Respect the user's cursor when hovering the preview buttons or away from the area.
+                if !std::mem::replace(&mut hover_paused, true) {
+                    tell(&page, tr(if preview_rect.has(cp.0, cp.1) { "Auto paused on controls" } else { "Move cursor into area" }));
+                }
+                if let Some(img) = s.next(Duration::from_millis(120), Some(crop))? {
+                    if (img.w, img.h) != (page.w, page.h) {
+                        break;
+                    }
+                    let p = prints(&img);
+                    let f = fixed(&page.last, &p);
+                    if let Found::Move(d) = locate(&page.last, &p, &f)
+                        && d != 0
+                    {
+                        if d.abs() > page.h * 3 / 10 {
+                            wait = None;
+                            page.add(&img, p, d, &f);
+                        } else {
+                            wait = Some((img, p, d, f));
+                        }
+                    }
+                }
+                continue;
+            }
+            if std::mem::replace(&mut hover_paused, false) {
+                tell(&page, tr("Auto scrolling..."));
+            }
+
+            let sent_notches = step_notches;
+            send_wheel(-sent_notches, state);
+
+            // Stitch intermediate frames while smooth-scrolling animates, and wait until the page settles.
+            let tick_start = Instant::now();
+            let mut saw_frame = false;
+            let mut moved_total = 0i32;
+            let mut bad_hit = false;
+
+            while state.load(Ordering::Relaxed) == GO && auto.load(Ordering::Relaxed) && !page.full() {
+                let elapsed = tick_start.elapsed();
+                if elapsed >= Duration::from_millis(750) {
+                    break;
+                }
+                let budget = if saw_frame { Duration::from_millis(170) } else { Duration::from_millis(360) };
+                let timeout = budget.min(Duration::from_millis(750).saturating_sub(elapsed));
+                let Some(img) = s.next(timeout, Some(crop))? else {
+                    break;
+                };
+                saw_frame = true;
+                if (img.w, img.h) != (page.w, page.h) {
+                    state.store(FINISH, Ordering::Relaxed);
+                    break;
+                }
+                let p = prints(&img);
+                let f = fixed(&page.last, &p);
+                let cur_usable = (page.h - (f.top + f.bottom) as i32).max(page.h / 2) as f32;
+                match locate(&page.last, &p, &f) {
+                    Found::Move(0) => wait = None,
+                    Found::Move(d) => {
+                        usable_h = usable_h * 0.7 + cur_usable * 0.3;
+                        bad_hit = false;
+                        if d.abs() > page.h * 3 / 10 {
+                            wait = None;
+                            page.add(&img, p, d, &f);
+                            moved_total += d;
+                            tell(&page, tr("Auto scrolling..."));
+                        } else {
+                            wait = Some((img, p, d, f));
+                        }
+                    }
+                    Found::Lost | Found::Twice => {
+                        if let Some((i, pp, d, ff)) = wait.take() {
+                            page.add(&i, pp, d, &ff);
+                            moved_total += d;
+                            // Re-try matching the new frame against the freshly committed intermediate frame.
+                            let f2 = fixed(&page.last, &p);
+                            match locate(&page.last, &p, &f2) {
+                                Found::Move(d2) if d2 != 0 => {
+                                    wait = Some((img, p, d2, f2));
+                                    bad_hit = false;
+                                }
+                                Found::Move(_) => bad_hit = false,
+                                _ => bad_hit = true,
+                            }
+                        } else {
+                            bad_hit = true;
+                        }
+                    }
+                }
+            }
+
+            // Commit the settled frame at the end of this scroll step.
+            if let Some((i, p, d, f)) = wait.take() {
+                page.add(&i, p, d, &f);
+                moved_total += d;
+                tell(&page, tr("Auto scrolling..."));
+            }
+
+            if state.load(Ordering::Relaxed) != GO || !auto.load(Ordering::Relaxed) || page.full() {
+                continue;
+            }
+
+            if bad_hit && moved_total == 0 {
+                recoveries += 1;
+                if recoveries <= 3 {
+                    // Gently step back up and halve the step size so the matcher locks back on.
+                    tell(&page, tr("Adjusting scroll speed..."));
+                    send_wheel(sent_notches * 0.5, state);
+                    step_notches = (step_notches * 0.5).max(0.25);
+                    px_per_notch = None;
+                    std::thread::sleep(Duration::from_millis(260));
+                } else {
+                    auto.store(false, Ordering::Relaxed);
+                    was_auto = false;
+                    tell(&page, tr("Paused. Scroll manually or Finish."));
+                }
+                continue;
+            }
+
+            if moved_total > 0 {
+                stalls = 0;
+                recoveries = 0;
+                let measured = moved_total as f32 / sent_notches.max(0.25);
+                let ema = match px_per_notch {
+                    Some(prev) => prev * 0.6 + measured * 0.4,
+                    None => measured,
+                };
+                px_per_notch = Some(ema);
+                // Fit step size to ~35% of usable capture height (65% overlap for reliable stitching).
+                let target_px = (usable_h * 0.35).clamp(72.0, usable_h * 0.45);
+                if moved_total as f32 > usable_h * 0.52 {
+                    step_notches = (sent_notches * 0.55).clamp(0.25, 3.0);
+                } else {
+                    let ideal = (target_px / ema.max(12.0)).clamp(0.25, 3.5);
+                    // Snap steps >= 1.0 to 0.5-notch increments; keep fractional only when 1 notch is too big.
+                    step_notches = if ideal >= 0.85 { (ideal * 2.0).round() / 2.0 } else { ideal };
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            } else {
+                // No movement observed on this tick.
+                if sent_notches < 1.0 {
+                    // Some classic Win32 apps ignore fractional (< 120) wheel deltas; retry at 1 full notch.
+                    step_notches = 1.0;
+                    continue;
+                }
+                stalls += 1;
+                if stalls >= 3 {
+                    tell(&page, tr("Reached the bottom"));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(220));
+            }
+            continue;
+        }
+
+        // Manual scroll mode.
         let Some(img) = s.next(Duration::from_millis(120), Some(crop))? else {
             // The page is at rest: accept the last position.
             if let Some((i, p, d, f)) = wait.take() {
@@ -468,6 +737,8 @@ impl View for Preview {
         let (ww, wh) = (w.size.get().0 as f32 / s, w.size.get().1 as f32 / s);
         let k = ease(self.born.elapsed().as_secs_f32() / 0.14);
         let mut act = GO;
+        let is_auto = self.auto.load(Ordering::Relaxed);
+        let mut toggle_auto = false;
         let a = self.ui.frame(c, s, |ui, c| {
             c.layer(k, None, || {
                 ui.panel(c, RectF::new(0.0, 0.0, ww, wh), &t);
@@ -475,8 +746,12 @@ impl View for Preview {
                     let (iw, ih) = (i.w as f32 / s, i.h as f32 / s);
                     c.image(i, RectF::new(ww / 2.0 - iw / 2.0, 10.0, iw, ih), 1.0);
                 }
-                c.text(&format!("{} px", self.rows), RectF::new(10.0, wh - 82.0, ww - 20.0, 18.0), &ui_font(12.0), t.ink, Align::Center);
-                c.text(&self.note, RectF::new(10.0, wh - 64.0, ww - 20.0, 18.0), &ui_font(12.0), t.muted, Align::Center);
+                c.text(&format!("{} px", self.rows), RectF::new(10.0, wh - 118.0, ww - 20.0, 18.0), &ui_font(12.0), t.ink, Align::Center);
+                c.text(&self.note, RectF::new(10.0, wh - 100.0, ww - 20.0, 18.0), &ui_font(12.0), t.muted, Align::Center);
+                let label = tr(if is_auto { "Pause auto (Space)" } else { "Auto scroll (Space)" });
+                if ui.button(c, RectF::new(10.0, wh - 76.0, ww - 20.0, 30.0), &t, &label, is_auto, true) {
+                    toggle_auto = true;
+                }
                 let b = (ww - 24.0) / 2.0;
                 if ui.button(c, RectF::new(10.0, wh - 40.0, b, 30.0), &t, &tr("Cancel"), false, true) {
                     act = CANCEL;
@@ -486,6 +761,13 @@ impl View for Preview {
                 }
             });
         });
+        if toggle_auto {
+            let next = !is_auto;
+            self.auto.store(next, Ordering::Relaxed);
+            if next {
+                self.recenter.store(true, Ordering::Relaxed);
+            }
+        }
         if act != GO {
             self.state.store(act, Ordering::Relaxed);
         }
@@ -498,6 +780,21 @@ impl View for Preview {
             if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
                 self.state.store(CANCEL, Ordering::Relaxed);
             }
+            let space = unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } < 0;
+            if space && !self.space_down {
+                let next = !self.auto.load(Ordering::Relaxed);
+                self.auto.store(next, Ordering::Relaxed);
+                if next {
+                    self.recenter.store(true, Ordering::Relaxed);
+                }
+                w.redraw();
+            }
+            self.space_down = space;
+            let enter = unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) } < 0;
+            if enter && !self.enter_down {
+                self.state.store(FINISH, Ordering::Relaxed);
+            }
+            self.enter_down = enter;
             return;
         }
         w.redraw();

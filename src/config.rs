@@ -38,6 +38,8 @@ choice!(OcrMode { Off = "off", Capture = "capture", TextLayer = "text_layer", Bo
 choice!(OcrEngine { Windows = "windows", Tesseract = "tesseract", Paddle = "paddleocr", Command = "command" } default Windows);
 choice!(OcrOutput { Text = "text", Json = "json" } default Text);
 choice!(Corner { TopLeft = "top_left", TopRight = "top_right", BottomLeft = "bottom_left", BottomRight = "bottom_right" } default BottomRight);
+choice!(CameraShape { Circle = "circle", Rounded = "rounded", Phone = "phone" } default Circle);
+choice!(YoutubePrivacy { Unlisted = "unlisted", Private = "private", Public = "public" } default Unlisted);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -91,6 +93,7 @@ pub struct Config {
     pub dynamic_window_metadata: bool,
     pub window_wheel_scroll: bool,
     pub window_wheel_scope: WheelScope,
+    pub scroll_auto: bool,
 
     pub save: bool,
     pub clipboard: bool,
@@ -128,6 +131,27 @@ pub struct Config {
     pub record_audio_input: String,
     /// -1 automatic, 0 off, 1 on.
     pub record_audio_echo_cancellation: i32,
+    pub record_camera: String,
+    pub record_camera_shape: CameraShape,
+    pub record_camera_size: u32,
+    pub record_camera_mirror: bool,
+    pub record_track_clicks: bool,
+
+    pub upload_google_client_id: String,
+    pub upload_google_client_secret: String,
+    pub upload_drive_public: bool,
+    pub upload_youtube_privacy: YoutubePrivacy,
+    pub upload_s3_endpoint: String,
+    pub upload_s3_bucket: String,
+    pub upload_s3_region: String,
+    pub upload_s3_access_key: String,
+    pub upload_s3_secret_key: String,
+    pub upload_s3_public_url: String,
+    pub upload_custom_command: String,
+
+    pub caption_api_url: String,
+    pub caption_api_key: String,
+    pub caption_model: String,
 
     pub thumbnail_timeout_ms: u32,
     pub thumbnail_monitor: String,
@@ -177,6 +201,7 @@ impl Default for Config {
             dynamic_window_metadata: true,
             window_wheel_scroll: true,
             window_wheel_scope: WheelScope::Workspace,
+            scroll_auto: true,
             save: true,
             clipboard: true,
             show_thumbnail: true,
@@ -211,6 +236,25 @@ impl Default for Config {
             record_audio_output: "auto".into(),
             record_audio_input: "default".into(),
             record_audio_echo_cancellation: -1,
+            record_camera: "off".into(),
+            record_camera_shape: CameraShape::Circle,
+            record_camera_size: 180,
+            record_camera_mirror: true,
+            record_track_clicks: true,
+            upload_google_client_id: String::new(),
+            upload_google_client_secret: String::new(),
+            upload_drive_public: true,
+            upload_youtube_privacy: YoutubePrivacy::Unlisted,
+            upload_s3_endpoint: String::new(),
+            upload_s3_bucket: String::new(),
+            upload_s3_region: "auto".into(),
+            upload_s3_access_key: String::new(),
+            upload_s3_secret_key: String::new(),
+            upload_s3_public_url: String::new(),
+            upload_custom_command: String::new(),
+            caption_api_url: String::new(),
+            caption_api_key: String::new(),
+            caption_model: "whisper-1".into(),
             thumbnail_timeout_ms: 5000,
             thumbnail_monitor: "active".into(),
             thumbnail_max_width: 220,

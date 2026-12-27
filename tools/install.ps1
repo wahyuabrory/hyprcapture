@@ -164,9 +164,21 @@ if ($hasRunKey -or $hasTask) {
     Remove-ItemProperty -Path $runKey -Name "HyprCapture" -ErrorAction SilentlyContinue
 }
 
-# Launch via the non-UIAccess launcher (which calls ShellExecuteW so Appinfo grants UIAccess with no UAC prompt).
-Start-Process -FilePath $installedLauncher -WorkingDirectory $InstallDir
-Start-Sleep -Seconds 1
+# Launch detached from the caller's job object (via Scheduled Task if enabled, else explorer.exe).
+if (Get-ScheduledTask -TaskPath '\HyprCapture\' -TaskName 'HyprCapture Open at Login' -ErrorAction SilentlyContinue) {
+    Start-ScheduledTask -TaskPath '\HyprCapture\' -TaskName 'HyprCapture Open at Login'
+    Start-Sleep -Seconds 1
+} else {
+    $tmpLnk = Join-Path $env:TEMP ("hyprcapture-launch-" + [guid]::NewGuid().ToString("N") + ".lnk")
+    $launch = $shell.CreateShortcut($tmpLnk)
+    $launch.TargetPath = $installedApp
+    $launch.Arguments = "--background"
+    $launch.WorkingDirectory = $InstallDir
+    $launch.Save()
+    Start-Process -FilePath "explorer.exe" -ArgumentList "`"$tmpLnk`""
+    Start-Sleep -Seconds 1
+    Remove-Item -LiteralPath $tmpLnk -ErrorAction SilentlyContinue
+}
 
 # Refresh File Explorer integration if enabled.
 if (Test-Path "HKCU:\Software\Classes\HyprCapture.File\shell\open\command") {

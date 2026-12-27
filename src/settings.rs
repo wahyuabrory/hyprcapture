@@ -18,7 +18,14 @@ use windows::core::BOOL;
 const SIDE: f32 = 176.0;
 const PAD: f32 = 28.0;
 const FIELD: f32 = 230.0;
-const TABS: [(&str, &str); 5] = [("select_all", "Capture"), ("save", "Save"), ("radio_button_checked", "Record"), ("keyboard", "Shortcuts"), ("tune", "App")];
+const TABS: [(&str, &str); 6] = [
+    ("select_all", "Capture"),
+    ("save", "Save"),
+    ("radio_button_checked", "Record"),
+    ("north_east", "Upload"),
+    ("keyboard", "Shortcuts"),
+    ("tune", "App"),
+];
 const SECONDS: [u32; 5] = [3, 5, 10, 20, 60];
 const COUNTDOWN: [u32; 4] = [0, 3, 5, 10];
 const LIMITS: [u32; 7] = [0, 5, 10, 30, 60, 300, 600];
@@ -52,6 +59,7 @@ pub struct Settings {
     start: bool,
     explorer: bool,
     devices: (Vec<(String, String)>, Vec<(String, String)>),
+    cameras: Vec<String>,
     /// The shortcut row that waits for keys.
     listening: Option<usize>,
     hwnd: isize,
@@ -101,7 +109,8 @@ impl Settings {
             Ok(c) => (c, String::new()),
             Err(e) => (Config::default(), format!("{e:#}")),
         };
-        Self { cfg, ui: Ui::default(), theme: Theme::system(), tab: 0, error, start: crate::starts_with_windows(), explorer: crate::explorer::active(), devices: crate::audio::devices(), listening: None, hwnd: 0 }
+        let cameras = crate::record::ffmpeg(&cfg).map(|e| crate::camera::devices(&e)).unwrap_or_default();
+        Self { cfg, ui: Ui::default(), theme: Theme::system(), tab: 0, error, start: crate::starts_with_windows(), explorer: crate::explorer::active(), devices: crate::audio::devices(), cameras, listening: None, hwnd: 0 }
     }
     fn rows(&self) -> Vec<Row> {
         let c = &self.cfg;
@@ -129,6 +138,7 @@ impl Settings {
                     row("Detect windows", "Click a window to capture it", Kind::Toggle(|c| &mut c.fusion_mode)),
                     row("Confirm before capture", "Adjust the area first, then press Enter", Kind::Toggle(|c| &mut c.confirm_before_capture)),
                     row("Crosshair", "A cross and dashed lines before you select an area", Kind::Toggle(|c| &mut c.selection_guides)),
+                    row("Auto scroll", "Scroll automatically during scrolling capture", Kind::Toggle(|c| &mut c.scroll_auto)),
                     row("Full screen takes", "", Kind::Choice(words(&["All monitors", "Current monitor", "Per monitor"]), c.fullscreen_scope.index(), |s, i| s.cfg.fullscreen_scope = FullScope::ALL[i])),
                 ]);
                 v
@@ -178,9 +188,45 @@ impl Settings {
                 if c.record_audio == Sound::Mix {
                     v.push(row("Mix", "", Kind::Choice(words(&["Manual", "Auto balance", "Voice priority"]), c.record_audio_mix.index(), |s, i| s.cfg.record_audio_mix = MixPreset::ALL[i])));
                 }
+                let mut cams = vec![tr("Off")];
+                cams.extend(self.cameras.iter().cloned());
+                let cam_i = if c.record_camera == "off" || c.record_camera.is_empty() { 0 } else { self.cameras.iter().position(|n| *n == c.record_camera).map_or(0, |i| i + 1) };
+                v.push(row("Camera bubble", "Live face or phone camera saved as an editable track", Kind::Choice(cams, cam_i, |s, i| {
+                    s.cfg.record_camera = if i == 0 { "off".into() } else { s.cameras[i - 1].clone() };
+                })));
+                if c.record_camera != "off" && !c.record_camera.is_empty() {
+                    v.push(row("Camera shape", "", Kind::Choice(words(&["Circle", "Rounded", "Phone frame"]), c.record_camera_shape.index(), |s, i| s.cfg.record_camera_shape = CameraShape::ALL[i])));
+                    v.push(row("Mirror camera", "", Kind::Toggle(|c| &mut c.record_camera_mirror)));
+                }
+                v.push(row("Track mouse clicks", "Enables 1-click Auto-zoom in the video editor", Kind::Toggle(|c| &mut c.record_track_clicks)));
                 v
             }
-            3 => vec![
+            3 => {
+                let signed = crate::upload::google_signed_in();
+                vec![
+                    row("Google OAuth JSON", "Import client_secret.json from Google Cloud Console", Kind::Button("Import", import_google_json)),
+                    row("Google Client ID", "", Kind::Text(|c| &mut c.upload_google_client_id)),
+                    row("Google Client Secret", "", Kind::Text(|c| &mut c.upload_google_client_secret)),
+                    row(
+                        "Google account",
+                        if signed { "Signed in for Google Drive and YouTube" } else { "Sign in for 1-click Drive and YouTube uploads" },
+                        if signed { Kind::Button("Sign out", google_sign_out) } else { Kind::Button("Sign in", google_sign_in) },
+                    ),
+                    row("Share Drive link publicly", "Anyone with the link can view", Kind::Toggle(|c| &mut c.upload_drive_public)),
+                    row("YouTube privacy", "", Kind::Choice(words(&["Unlisted", "Private", "Public"]), c.upload_youtube_privacy.index(), |s, i| s.cfg.upload_youtube_privacy = YoutubePrivacy::ALL[i])),
+                    row("S3 / R2 Endpoint", "AWS S3, Cloudflare R2, Backblaze B2, MinIO, Spaces", Kind::Text(|c| &mut c.upload_s3_endpoint)),
+                    row("S3 / R2 Bucket", "", Kind::Text(|c| &mut c.upload_s3_bucket)),
+                    row("S3 / R2 Region", "For example us-east-1 or auto for Cloudflare R2", Kind::Text(|c| &mut c.upload_s3_region)),
+                    row("S3 / R2 Access Key", "", Kind::Text(|c| &mut c.upload_s3_access_key)),
+                    row("S3 / R2 Secret Key", "", Kind::Text(|c| &mut c.upload_s3_secret_key)),
+                    row("S3 / R2 Public URL", "Optional custom CDN URL prefix for copied links", Kind::Text(|c| &mut c.upload_s3_public_url)),
+                    row("Custom upload command", "Use {file} for the exported path; printed URL is copied", Kind::Text(|c| &mut c.upload_custom_command)),
+                    row("Caption API URL", "Optional OpenAI/Groq Whisper URL (blank = local Whisper or Windows Speech)", Kind::Text(|c| &mut c.caption_api_url)),
+                    row("Caption API Key", "API key for Whisper auto-caption (optional)", Kind::Text(|c| &mut c.caption_api_key)),
+                    row("Caption model", "For example whisper-1 or whisper-large-v3-turbo", Kind::Text(|c| &mut c.caption_model)),
+                ]
+            }
+            4 => vec![
                 row("Capture and edit", "", Kind::Keys(|h| &mut h.editor)),
                 row("Capture without the editor", "", Kind::Keys(|h| &mut h.open)),
                 row("Fullscreen", "", Kind::Keys(|h| &mut h.fullscreen)),
@@ -570,4 +616,36 @@ fn heard_all(got: Option<String>) {
             v.store(&before);
         }
     });
+}
+fn import_google_json() {
+    let h = OPEN.with_borrow(|o| o.as_ref().and_then(|o| o.1.upgrade()).map_or(0, |v| v.borrow().hwnd));
+    let Some(p) = output::ask_file_filter(HWND(h as *mut _), "Google OAuth JSON", "*.json") else { return };
+    match crate::upload::import_google_client_json(&p) {
+        Ok((id, secret)) => with_view(|v| {
+            let before = v.cfg.clone();
+            v.cfg.upload_google_client_id = id;
+            v.cfg.upload_google_client_secret = secret;
+            v.error.clear();
+            v.store(&before);
+        }),
+        Err(e) => with_view(|v| v.error = format!("{e:#}")),
+    }
+}
+fn google_sign_in() {
+    let cfg = OPEN.with_borrow(|o| o.as_ref().and_then(|o| o.1.upgrade()).map(|v| v.borrow().cfg.clone())).unwrap_or_default();
+    let ui = Remote::new();
+    std::thread::spawn(move || {
+        let r = crate::upload::sign_in_google(&cfg);
+        ui.run(move || with_view(|v| match r {
+            Ok(()) => {
+                v.error.clear();
+                output::toast(&tr("Signed in"), &tr("Google Drive and YouTube uploads are ready"), None);
+            }
+            Err(e) => v.error = format!("{e:#}"),
+        }));
+    });
+}
+fn google_sign_out() {
+    crate::upload::google_sign_out();
+    with_view(|v| v.error.clear());
 }

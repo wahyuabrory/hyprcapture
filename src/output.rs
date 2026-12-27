@@ -274,6 +274,35 @@ pub fn print(img: &Image) -> Result<()> {
     Ok(())
 }
 const PICTURES: PCWSTR = w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico;*.jxl");
+pub fn open_url(url: &str) {
+    unsafe {
+        let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    }
+}
+pub fn ask_file_filter(owner: HWND, name: &str, spec: &str) -> Option<PathBuf> {
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let n = HSTRING::from(name);
+        let s = HSTRING::from(spec);
+        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(s.as_ptr()) }];
+        d.SetFileTypes(&f).ok()?;
+        d.Show(Some(owner)).ok()?;
+        path_of(&d.GetResult().ok()?)
+    }
+}
+pub fn ask_save_filter(owner: HWND, default_name: &str, ext: &str, label: &str, spec: &str) -> Option<PathBuf> {
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+        let n = HSTRING::from(label);
+        let s = HSTRING::from(spec);
+        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(s.as_ptr()) }];
+        d.SetFileTypes(&f).ok()?;
+        d.SetDefaultExtension(&HSTRING::from(ext)).ok()?;
+        d.SetFileName(&HSTRING::from(default_name)).ok()?;
+        d.Show(Some(owner)).ok()?;
+        path_of(&d.GetResult().ok()?)
+    }
+}
 pub fn ask_folder(owner: HWND) -> Option<PathBuf> {
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;

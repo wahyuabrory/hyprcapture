@@ -3,6 +3,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 mod ann;
 mod audio;
+mod camera;
 mod capture;
 mod clip;
 mod config;
@@ -30,6 +31,8 @@ mod settings;
 mod thumb;
 mod touch;
 mod ui;
+mod upload;
+mod vid_model;
 mod vidwin;
 mod win;
 

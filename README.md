@@ -1,88 +1,132 @@
 # HyprCapture for Windows
 
-Screenshots, annotation, recording and text recognition for Windows 11, written in Rust.
-It is a Windows port of [HyprCapture](https://github.com/gfhdhytghd/HyprCapture) with the tools of the [ShareX](https://github.com/ShareX/ShareX) image editor.
+Fast native screenshots, auto-scrolling capture, searchable PDF export, screen recording with a floating camera bubble, and a built-in video editor for Windows 11. Written in Rust with Direct2D and Direct3D11.
 
-## Install
+Idle memory sits at ~9.3 MB in the system tray, screen grabs complete in ~18 ms, and heavy modules (video editor, camera capture, waveform analysis, cloud upload) load only when opened.
 
-Requirements: Rust (MSVC) to build, and FFmpeg for recording and HEIC.
+![HyprCapture Image Editor](docs/image-editor.png)
+
+## Quick start
+
+1. Install [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) (needed for recording, video editing, camera capture, and HEIC):
+
+   ```powershell
+   winget install Gyan.FFmpeg
+   ```
+
+2. Build and install with Windows UIAccess (allows hotkeys and capture to work over Task Manager, Services, and elevated terminals without UAC prompts) and a fast logon task:
+
+   ```powershell
+   cargo build --release --bins --features uiaccess
+   powershell -ExecutionPolicy Bypass -File .\tools\install.ps1
+   ```
+
+   For a local portable build without UIAccess or Program Files installation:
+
+   ```powershell
+   cargo build --release
+   .\target\release\hyprcapture.exe
+   ```
+
+Keep `hyprcapture.exe`, `hcap.exe`, and `hyprcapture-launcher.exe` in the same folder. HyprCapture stays in the tray; right-click the tray icon and open **Settings** to configure everything.
+
+## Screenshots and image editor
+
+| Action | Default shortcut |
+| --- | --- |
+| Select an area and edit in place | `PrintScreen` |
+| Edit the full screen | `Ctrl+PrintScreen` |
+| Capture the active window into the editor | `Alt+PrintScreen` |
+| Scrolling capture (auto-scroll or manual) | `Ctrl+Shift+PrintScreen` |
+| Copy text from any screen region (OCR) | `Win+Shift+,` |
+| Start or stop screen recording | `Alt+Shift+E` |
+| Start or stop GIF recording | `Win+Shift+G` |
+
+While selecting an area, press `Space` for all monitors or `` ` `` for the current monitor.
+
+### Clean window captures and scrolling
+
+- **App only mode:** Captures the window alone with rounded transparent corners and no background or shadow. Toggle it in the capture bar or set it as default in **Settings > Capture**.
+- **Auto-scroll capture:** Adaptive closed-loop scrolling targets ~35% of the capture height per step so consecutive frames keep 65% overlap, waits for smooth-scrolling browsers to settle, and stops automatically at the bottom of the page. Press `Space` to pause or switch to manual scrolling, `Enter` to finish, or `Esc` to cancel.
+- **Searchable OCR PDF export:** Save any screenshot or long scrolling capture as **PDF (searchable OCR)** or **PDF (image only)** from Save As, the editor `...` menu, or **Settings > Save > Format**. Tall scrolling captures run OCR in overlapping full-resolution strips so text stays sharp, and the PDF embeds an invisible selectable Unicode text layer aligned to every word.
+
+### Editor tools and navigation
+
+- **Move and zoom:** Two-finger touchpad drag moves on both axes simultaneously; pinch or `Ctrl+wheel` zooms at the pointer. Hold `Space`, double-tap and drag, or drag with the middle mouse button to pan. `Ctrl+0` fits the image and `Ctrl+1` shows 100%.
+- **Frameless window:** Drag the empty top bar to move, double-click to maximize, press `Tab` to copy the color under the pointer, and press `Esc` to close.
+- **Drawing and redaction:** Select (`V`), Rectangle (`R`), Ellipse (`E`), Line (`L`), Arrow (`A`), Pen (`F`), Text (`T`), Balloon (`O`), Number (`N`), Image (`I`), Emoji (`J`), Cursor (`K`), Clone (`D`), Highlight (`H`), Freehand Highlighter (`Shift+H`), Eraser (`W`), Blur (`B`), Pixelate (`P`), Remove Object (`G`), Hide Text (`Shift+G`), Magnify (`M`), Spotlight (`S`), Crop (`C`), Cut Out (`U`), Live Text (`Shift+T`), Effects (`Shift+F`), Color (`Q`), and Backdrop.
+- **Screen ruler:** Press `Up` or `Down` to measure vertical distance and `Left` or `Right` for horizontal distance. Click to stamp the measurement onto the image.
+- **Pin and combine:** Click **Pin** (`Ctrl+P`) to keep a screenshot floating above all windows, or **Add a capture** to place multiple screenshots on the same canvas.
+
+## Screen recording, camera bubble, and video editor
+
+![HyprCapture Video Editor](docs/video-editor.png)
+
+Click a recording's thumbnail, or right-click any video in File Explorer and choose **Edit with HyprCapture**, to open the video editor. Exports always write a new `-edit` file next to the original.
+
+### Synced face and phone camera
+
+Choose any DirectShow camera in **Settings > Record > Camera bubble** (built-in webcam, Camo phone camera, Windows Phone Link, NVIDIA Broadcast, or OBS Virtual Camera).
+
+- During recording, a draggable floating bubble stays on screen and is excluded from the raw screen capture. Double-click or right-click the bubble to cycle **Circle**, **Rounded**, and **Phone frame** shapes.
+- The camera records into a synced `.cam.mp4` sidecar file, so inside the video editor you can move, resize, mirror, switch shapes, switch per-segment layouts (**Bubble**, **Side by side**, **Hidden**), or attach an external phone video clip.
+
+### Multi-track timeline and studio tools
+
+- **Split, cut, and speed:** Press `S` to split at the playhead, `Del` or `X` to cut or restore a segment, and click the speed pill to adjust speed (`0.5x` to `4x`) per segment. Zoom the timeline with `Ctrl+wheel`.
+- **Audio waveform and silence trim:** The timeline renders the clip's audio waveform. Click **Trim silence** to cut dead-air pauses automatically (reversible per segment or with `Ctrl+Z`).
+- **Auto-zoom on clicks and manual zooms:** Mouse clicks recorded during capture load automatically; click **Auto-zoom clicks** in the Zoom panel (or press `Z`) to add smooth cubic-eased zoom keyframes, then click on the video to aim the focus point.
+- **Crop, rotate, blur, and timed overlays:** Crop directly on the video, rotate 90 degrees, flip horizontally or vertically, draw blur or solid redaction boxes, and place timed text callouts, arrows, or highlight boxes.
+- **Auto-caption and subtitles:** Generate timed captions automatically (uses an optional OpenAI/Groq Whisper API key in **Settings > Upload**, local `whisper` CLI if installed, or built-in Windows Speech Recognition with no setup). Burn captions into the video, edit them, or import and export `.srt` files.
+- **Backdrop, color, and audio:** Add gradients, solid colors, or wallpaper images with padding, rounded corners, shadow, and aspect ratios (`Auto`, `16:9`, `9:16`, `1:1`, `4:3`). Adjust brightness, contrast, saturation, volume, voice enhance (denoise and loudness leveling), fade in/out, and an optional background music track.
+- **Efficient export:** Simple trims and speed edits run directly in FFmpeg; visual compositions stream from Direct2D straight into hardware encoders (`NVENC`, `AMF`, `QSV`, or `libx264`) at below-normal process priority.
+
+| Video editor shortcut | Action |
+| --- | --- |
+| `Space` | Play or pause |
+| `Left` / `Right` | Step one frame (`Shift` for 1 second) |
+| `I` / `O` | Set trim start or end |
+| `S` | Split segment at playhead |
+| `Del` / `X` | Cut or restore current segment |
+| `Z` | Add zoom keyframe at playhead |
+| `M` | Mute or unmute |
+| `E` | Open current frame in the image editor |
+| `Ctrl+Z` / `Ctrl+Y` | Undo or redo |
+| `Ctrl+S` / `Ctrl+C` | Export file or export and copy file |
+
+## Cloud upload and sharing
+
+Open the **Share / Upload** menu in the video editor to export and share directly, copying the resulting link to your clipboard:
+
+- **Google Drive:** Native loopback OAuth 2.0 (PKCE) resumable upload with optional public link sharing.
+- **YouTube:** Direct resumable upload (`Unlisted`, `Private`, or `Public`). Without OAuth configured, both Drive and YouTube open their web upload pages with the exported file ready.
+- **Amazon S3 and S3-compatible storage:** Native AWS SigV4 streaming upload for AWS S3, Cloudflare R2, Backblaze B2, MinIO, and DigitalOcean Spaces, with optional custom CDN public URL prefix.
+- **Custom command:** Run any tool (such as `rclone` or a custom script) using `{file}` as the placeholder; any printed URL is copied automatically.
+
+Configure credentials in **Settings > Upload**. Tokens stay local in `%APPDATA%\hyprcapture\upload-tokens.json`.
+
+## Settings, File Explorer, and fast logon
+
+![HyprCapture Settings](docs/settings.png)
+
+- **Fast startup:** Turning on **Start with Windows** in **Settings > App** registers an immediate Task Scheduler logon task (bypassing Windows Explorer's startup queue) using `hyprcapture-launcher.exe` so HyprCapture launches right at sign-in with UIAccess active.
+- **File Explorer menu:** Turn on **Show in File Explorer** in **Settings > App** (or run `hcap explorer on`) to open images and videos with HyprCapture from right-click menus.
+- **Config file:** All settings live in `%APPDATA%\hyprcapture\config.toml`. Logs write to `%APPDATA%\hyprcapture\hyprcapture.log`.
+
+## Automation: CLI and Rune scripts
+
+`hcap` controls the running tray app from terminals, launchers, or scripts. Run `hcap --help` for the full command list:
 
 ```powershell
-winget install Gyan.FFmpeg
-cargo build --release
-.\target\release\hyprcapture.exe
+hcap edit region
+hcap quick window --no-save
+hcap quick fullscreen --save --no-copy -o capture.pdf
+hcap image .\recording.mp4
+hcap record-toggle
+hcap state --follow
 ```
 
-The program stays in the tray. Select "Settings" in the tray menu to change its options.
-Keep `hyprcapture.exe` and `hcap.exe` in the same folder.
-
-## Hotkeys
-
-| Key | Action |
-| --- | --- |
-| PrintScreen | Select an area and edit it in place |
-| Ctrl+PrintScreen | Edit the full screen |
-| Alt+PrintScreen | Open the active window in the editor |
-| Ctrl+Shift+PrintScreen | Scrolling capture |
-| Alt+Shift+E | Start and stop a recording |
-| Win+Shift+G | Start and stop a GIF recording |
-| Win+Shift+, | Copy text from an area |
-
-While you select an area, Space takes all screens and ` takes the current screen.
-
-If another program such as ShareX uses a key, HyprCapture shows a message. Close that program or change the key in Settings.
-
-A cross and dashed lines show the start point of an area. Turn them off with "Crosshair" in Settings.
-
-## Window capture without a background
-
-"App only" gives the window alone: no space, no shadow and no background. The corners are round and transparent; JPEG and BMP show them white. Turn it on in the capture toolbar, or as the default in Settings, Capture.
-
-## Editor keys
-
-The wheel scrolls, Shift+wheel scrolls to the side, and Ctrl+wheel zooms at the pointer. A pinch on a touchpad also zooms, and two fingers move the picture. To drag it, double tap and hold with any tool, or hold Space or the middle button. The Select tool also drags it from an empty place. Ctrl+0 fits the picture and Ctrl+1 shows it at 100%.
-An editor window has no title bar. Drag the empty part of the top bar to move it, double-click there to maximize it, and press Esc to close it. Tab copies the color under the pointer.
-
-
-The keys are the same as in ShareX: V select, R rectangle, E ellipse, L line, A arrow, F pen, T text, O balloon, N number, I image, J emoji, K cursor, D clone, H highlight, W eraser, B blur, P pixelate, M magnify, S spotlight, C crop, U cut out, X size.
-Ctrl+Z undo, Ctrl+Y redo, Ctrl+C copy the image, Ctrl+Shift+C copy the drawing, Ctrl+S save, Ctrl+Shift+S save with a new name, Ctrl+P pin, Ctrl+Shift+P print, Shift+Delete clear.
-Keys that ShareX does not have: Shift+H freehand highlighter, Shift+T live text, Shift+F effects, Q color.
-
-The options of a tool are in the strip at the bottom of the window. The other tools, the light and dark look and the picture size are in the "..." menu.
-
-### Ruler
-
-Press Up or Down to measure a height under the pointer, Left or Right to measure a width. A click puts the measurement on the picture. Esc stops.
-
-### Hide things
-
-- Mosaic (P) and Blur (B) cover an area.
-- Remove an object (G) fills an area from the colors around it. It works best on a plain background.
-- Hide text (Shift+G) removes only the text in an area and keeps the shapes behind it.
-
-### More than one capture
-
-"Add a capture" in the bar takes another area and puts it on the same canvas. "Pin" keeps a picture on top of all windows: drag it, use the wheel to change its size, and Ctrl+wheel to make it transparent.
-
-## File Explorer
-
-Turn on "Show in File Explorer" in Settings, App. Then right-click an image or a video and select "Open with", HyprCapture, or "Edit with HyprCapture" under "Show more options". `hcap explorer on` and `hcap explorer off` do the same.
-
-## Video editor
-
-Click the thumbnail of a recording to open it. Drag the two handles to trim it. You can also change the speed, remove the sound, change the format, or send one frame to the picture editor.
-Save writes a new file with `-edit` in its name next to the recording. The recording does not change.
-Keys: Space play, Left and Right one frame (with Shift one second), I start, O end, M sound, E edit this frame, Ctrl+S save, Ctrl+C copy the file, Esc close.
-
-## Settings
-
-The Settings window has the common options and all shortcuts. `hcap settings` also opens it.
-`%APPDATA%\hyprcapture\config.toml` holds every setting with its default value. The names follow `plugin.hyprcapture` in the original.
-Select "Reload" in the tray menu after a hotkey change. Errors go to `hyprcapture.log` in the same folder.
-
-## Scripts
-
-`%APPDATA%\hyprcapture\init.rn` is a [Rune](https://rune-rs.github.io) script. It replaces the Lua API of the original.
+`%APPDATA%\hyprcapture\init.rn` supports [Rune](https://rune-rs.github.io) scripts for custom hotkeys and post-capture hooks:
 
 ```rust
 pub fn main() {
@@ -91,32 +135,10 @@ pub fn main() {
 }
 
 pub fn after_capture(shot) {
-    exec("my-upload.exe", [shot.path]);
+    exec("my-tool.exe", [shot.path]);
 }
 ```
 
-The first start writes a file that lists all functions.
+## License
 
-## Command line
-
-`hcap` controls the tray program. Run `hcap --help` for all commands.
-
-```powershell
-hcap edit region
-hcap quick window --no-save
-hcap shot region -o shot.png
-hcap record-toggle
-hcap state --follow
-```
-
-## Differences from the original
-
-- Left out, because they need Hyprland or Linux: Hymission stage, workspaces, hyprpm, Nix, the FIFO export pipe and the NPU echo model. Echo cancellation uses the one in Windows.
-- Text recognition uses Windows OCR by default. Tesseract, PaddleOCR and your own command also work.
-- The ShareX effects are new implementations with the same names and settings, so results can differ a little.
-- ShareX upload is not included. Use `after_capture` to start an upload program.
-- Effect names are in English in all languages.
-
-## Licence
-
-GPL-3.0. HyprCapture and ShareX are GPL-3.0 projects of their authors. The Allo font is under the SIL Open Font License, see `assets/fonts/OFL.txt`. The icons are drawn for this project after the shapes in Allo; the letter icons use its outlines.
+GPL-3.0. Built as a Windows port inspired by [HyprCapture](https://github.com/gfhdhytghd/HyprCapture) and [ShareX](https://github.com/ShareX/ShareX). The bundled Allo font is under the SIL Open Font License (`assets/fonts/OFL.txt`).

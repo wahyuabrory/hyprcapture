@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Target {
@@ -465,6 +466,17 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     for t in &tracks {
         let _ = t.3.send(t0);
     }
+    let cam = if !animation(cfg.record_format) && !cfg.record_camera.is_empty() && cfg.record_camera != "off" {
+        match crate::camera::CamRecorder::start(exe.clone(), cfg.record_camera.clone(), area, &out, cfg, ui) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                crate::log(&format!("camera start: {e:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     *NOW.lock().unwrap() = Some(Now {
         phase: "recording",
         backend: if matches!(g.from, Frames::Window { .. }) { "compositor" } else { "visible" },
@@ -481,7 +493,23 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     let max = if cfg.record_max_seconds > 0 { Some(Duration::from_secs(cfg.record_max_seconds as u64)) } else { None };
     let mut n = 0u64;
     let mut broken = false;
+    let mut clicks: Vec<crate::camera::ClickEvent> = vec![];
+    let mut lbtn_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
     'all: while !STOP.load(Ordering::Relaxed) && max.is_none_or(|m| from.elapsed() < m) {
+        if cfg.record_track_clicks && !animation(cfg.record_format) {
+            let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+            if down && !lbtn_down {
+                let cp = cursor_pos();
+                if area.has(cp.0, cp.1) {
+                    clicks.push(crate::camera::ClickEvent {
+                        t: from.elapsed().as_secs_f64(),
+                        x: ((cp.0 - area.x) as f32 / area.w.max(1) as f32).clamp(0.0, 1.0),
+                        y: ((cp.1 - area.y) as f32 / area.h.max(1) as f32).clamp(0.0, 1.0),
+                    });
+                }
+            }
+            lbtn_down = down;
+        }
         let due = from.elapsed().as_nanos() as u64 * fps as u64 / 1_000_000_000 + 1;
         if n >= due {
             let next = Duration::from_nanos(n * 1_000_000_000 / fps as u64);
@@ -507,6 +535,14 @@ fn run(job: &Job, area: Rect, ui: Remote) -> Result<()> {
     let length = from.elapsed();
     drop(pipe);
     drop(g);
+    if let Some(c) = cam {
+        c.finish();
+    }
+    if !clicks.is_empty()
+        && let Ok(json) = serde_json::to_string(&clicks)
+    {
+        let _ = std::fs::write(crate::camera::sidecar_clicks(&out), json);
+    }
     if let Some(s) = NOW.lock().unwrap().as_mut() {
         s.phase = "finalizing";
         s.length = Some(length);
